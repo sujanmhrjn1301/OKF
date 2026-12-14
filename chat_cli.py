@@ -24,6 +24,8 @@ import os
 import re
 import sys
 import warnings
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -793,8 +795,8 @@ def build_system_prompt(intent: dict[str, Any]) -> str:
     return BASE_SYSTEM_PROMPT + "\n\n" + domain_block
 
 
-def stream_openrouter(messages: list[dict[str, str]]) -> str:
-    """Stream response from OpenRouter."""
+def iter_openrouter_tokens(messages: list[dict[str, str]]) -> Iterator[str]:
+    """Yield streamed completion tokens from OpenRouter."""
     if not OPENROUTER_API_KEY:
         raise ValueError("OPENROUTER_API_KEY is missing in .env file.")
 
@@ -814,7 +816,6 @@ def stream_openrouter(messages: list[dict[str, str]]) -> str:
     if resp.status_code != 200:
         raise RuntimeError(f"OpenRouter API error {resp.status_code}: {resp.text}")
 
-    full_response = []
     for line in resp.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
             continue
@@ -822,14 +823,20 @@ def stream_openrouter(messages: list[dict[str, str]]) -> str:
         if data_str == "[DONE]":
             break
         try:
-            chunk = json.loads(data_str)
-            delta = chunk["choices"][0]["delta"].get("content", "")
-            if delta:
-                sys.stdout.write(delta)
-                sys.stdout.flush()
-                full_response.append(delta)
-        except Exception:
+            delta = json.loads(data_str)["choices"][0]["delta"].get("content", "")
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
             continue
+        if delta:
+            yield delta
+
+
+def stream_openrouter(messages: list[dict[str, str]]) -> str:
+    """Stream response from OpenRouter to stdout and return the full text."""
+    full_response = []
+    for delta in iter_openrouter_tokens(messages):
+        sys.stdout.write(delta)
+        sys.stdout.flush()
+        full_response.append(delta)
 
     print()
     return "".join(full_response)
@@ -924,6 +931,200 @@ def is_follow_up_heuristic(prompt: str) -> bool:
     return False
 
 
+@dataclass
+class RetrievalCache:
+    """Per-session cache of the last retrieved statutory context, reused for conversational follow-ups."""
+
+    combined_context: str = ""
+    sources: list[dict[str, Any]] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.combined_context and self.sources)
+
+    def clear(self) -> None:
+        self.combined_context = ""
+        self.sources = []
+        self.citations = []
+
+
+@dataclass
+class PreparedTurn:
+    messages: list[dict[str, str]]
+    citations: list[dict[str, Any]]
+    is_follow_up: bool
+
+
+def assemble_context(hydrated: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """Render hydrated provisions into prompt context blocks plus citation metadata."""
+    context_blocks = []
+    citations_metadata = []
+
+    for doc in hydrated:
+        doc_name = doc.get("document_title") or doc.get("document_id", "Nepal Law")
+        ref_name = doc.get("structural_ref") or doc.get("title", "")
+        parent_title = doc.get("parent_title", "")
+        parent_num = doc.get("parent_number")
+        page_num = doc.get("page")
+        content = doc.get("content", "")
+        if doc.get("is_cross_ref"):
+            scope = doc.get("ref_scope", "INTRA_DOCUMENT")
+            scope_label = (
+                "=== [CROSS-DOCUMENT REFERENCE: CITED ACROSS DIFFERENT LEGISLATION] ==="
+                if scope == "CROSS_DOCUMENT"
+                else "=== [INTRA-DOCUMENT REFERENCE: CITED WITHIN THE SAME ACT] ==="
+            )
+            rel_desc = doc.get("relationship_description") or doc.get("relationship_label") or "Referred statutory provision"
+            block = (
+                f"--- SOURCE: {doc_name} | {ref_name} ---\n"
+                f"{scope_label}\n"
+                f"LEGAL RELATIONSHIP: {rel_desc}\n"
+                f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
+                f"{content}\n"
+            )
+        else:
+            block = (
+                f"--- SOURCE: {doc_name} | {ref_name} [PRIMARY GOVERNING PROVISION] ---\n"
+                f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
+                f"{content}\n"
+            )
+        context_blocks.append(block)
+
+        citations_metadata.append({
+            "document_id": doc.get("document_id"),
+            "document_title": doc_name,
+            "structural_ref": ref_name,
+            "unit_number": doc.get("unit_number"),
+            "page": page_num,
+            "title": doc.get("title"),
+            "content": content,
+            "is_cross_ref": doc.get("is_cross_ref", False),
+            "ref_scope": doc.get("ref_scope", "INTRA_DOCUMENT"),
+            "relationship_description": doc.get("relationship_description", ""),
+        })
+
+    return "\n".join(context_blocks), citations_metadata
+
+
+def _resolve_intent(
+    prompt: str,
+    recent_history: list[dict[str, Any]],
+    cache: RetrievalCache,
+) -> tuple[dict[str, Any], bool]:
+    """Return (intent, is_follow_up), using the zero-cost heuristic before the LLM classifier."""
+    has_active_context = cache.is_active
+
+    if has_active_context and recent_history and is_follow_up_heuristic(prompt):
+        print("\n[Conversational Mode] Reusing active statutory context (zero retrieval delay)...")
+        return {
+            "intent": "FOLLOW_UP",
+            "reasoning": "Conversational follow-up on active legal context",
+            "suggested_provisions": [],
+        }, True
+
+    print("\n[1/5] Classifying query intent...")
+    intent = classify_query_intent(
+        prompt,
+        recent_history=recent_history if has_active_context else None,
+        has_active_context=has_active_context,
+    )
+    intent_type = intent.get("intent", "MIXED")
+
+    if intent_type == "FOLLOW_UP" and has_active_context:
+        print("       Domain: FOLLOW_UP (Referencing active discussion)")
+        print("       [Conversational Mode] Reusing active statutory context (zero retrieval delay)...")
+        return intent, True
+
+    print(f"       Domain: {intent_type}")
+    if intent.get("suggested_provisions"):
+        print(f"       Suggested Provisions: {intent['suggested_provisions']}")
+    return intent, False
+
+
+def _retrieve_fresh_context(prompt: str, intent: dict[str, Any], chat_mode: str, cache: RetrievalCache) -> None:
+    """Run Layers 2-5 and store the assembled context in the cache."""
+    print("[2/5] Decomposing into sub-queries...")
+    sub_queries = decompose_query(prompt, intent)
+    print(f"       Generated {len(sub_queries)} search angles")
+
+    print("[3/5] Retrieving from Two-Tier Supabase Knowledge Base...")
+    doc_filter = None if chat_mode == "all_laws" else chat_mode
+    candidates = retrieve_multi_query(
+        sub_queries,
+        top_k_per_query=10,
+        document_id=doc_filter,
+        user_prompt=prompt,
+        suggested_provisions=intent.get("suggested_provisions", []),
+    )
+    print(f"       Retrieved {len(candidates)} candidate provisions")
+
+    candidates = expand_with_cross_references(candidates, intent)
+
+    print("[4/5] Reranking candidates...")
+    reranked = rerank_candidates(prompt, candidates, intent, top_k=8)
+    print(f"       Top {len(reranked)} provisions selected")
+
+    hydrated = hydrate_parent_context(reranked)
+
+    print("[5/5] Assembling statutory & constitutional prompt...")
+    combined_context, citations_metadata = assemble_context(hydrated)
+    cache.sources = hydrated
+    cache.combined_context = combined_context
+    cache.citations = citations_metadata
+
+
+def _build_messages(
+    prompt: str,
+    intent: dict[str, Any],
+    recent_history: list[dict[str, Any]],
+    combined_context: str,
+    is_follow_up: bool,
+) -> list[dict[str, str]]:
+    messages = [{"role": "system", "content": build_system_prompt(intent)}]
+    for h in recent_history:
+        messages.append({"role": h["role"], "content": h["content"]})
+
+    if is_follow_up:
+        user_turn_content = f"""CONVERSATIONAL MODE: Follow-up question / clarification on the active legal scenario.
+
+ACTIVE RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
+{combined_context}
+
+USER FOLLOW-UP / INSTRUCTION:
+{prompt}
+
+Please answer the user's follow-up directly, keeping consistency with the previous analysis and grounding your response in the active statutory context above."""
+    else:
+        user_turn_content = f"""QUERY INTENT: {intent.get('intent', 'MIXED')}
+{f"ANALYSIS FOCUS: {intent.get('reasoning', '')}" if intent.get('reasoning') else ""}
+
+RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
+{combined_context}
+
+USER QUESTION / SCENARIO:
+{prompt}
+
+Please answer the user's question directly and thoroughly with exact Article / Section citations from the context above."""
+
+    messages.append({"role": "user", "content": user_turn_content})
+    return messages
+
+
+def prepare_turn(
+    prompt: str,
+    chat_mode: str,
+    recent_history: list[dict[str, Any]],
+    cache: RetrievalCache,
+) -> PreparedTurn:
+    """Route the turn (follow-up vs fresh retrieval) and build the LLM messages. Shared by CLI and web API."""
+    intent, is_follow_up = _resolve_intent(prompt, recent_history, cache)
+    if not is_follow_up:
+        _retrieve_fresh_context(prompt, intent, chat_mode, cache)
+    messages = _build_messages(prompt, intent, recent_history, cache.combined_context, is_follow_up)
+    return PreparedTurn(messages=messages, citations=cache.citations, is_follow_up=is_follow_up)
+
+
 def chat_loop(user: dict[str, Any], session: dict[str, Any]):
     chat_mode = session.get("chat_mode", "all_laws")
     mode_desc = {
@@ -939,10 +1140,7 @@ def chat_loop(user: dict[str, Any], session: dict[str, Any]):
     print("Commands: /history, /sessions, /sources, /upload, /reset, /exit")
     print("=" * 70)
 
-    last_combined_context = ""
-    last_retrieved_sources = []
-    last_citations_metadata = []
-    last_intent: dict[str, Any] = {}
+    cache = RetrievalCache()
 
     while True:
         try:
@@ -966,11 +1164,11 @@ def chat_loop(user: dict[str, Any], session: dict[str, Any]):
             print("--- END HISTORY ---\n")
             continue
         elif prompt.lower() == "/sources":
-            if not last_retrieved_sources:
+            if not cache.sources:
                 print("\nNo sources retrieved yet for this session.\n")
             else:
                 print("\n--- RETRIEVED SOURCES FOR LAST ANSWER ---")
-                for s in last_retrieved_sources:
+                for s in cache.sources:
                     doc = s.get("document_title") or s.get("document_id", "")
                     ref = s.get("structural_ref") or s.get("title", "")
                     title = s.get("title") or ""
@@ -989,17 +1187,11 @@ def chat_loop(user: dict[str, Any], session: dict[str, Any]):
         elif prompt.lower() == "/sessions":
             session = select_or_create_session(user)
             chat_mode = session.get("chat_mode", "all_laws")
-            last_combined_context = ""
-            last_retrieved_sources = []
-            last_citations_metadata = []
-            last_intent = {}
+            cache.clear()
             print(f"\nSwitched to session: {session['title']} (Mode: {chat_mode})\n")
             continue
         elif prompt.lower() == "/reset":
-            last_combined_context = ""
-            last_retrieved_sources = []
-            last_citations_metadata = []
-            last_intent = {}
+            cache.clear()
             print("\n[RESET] Active retrieval context cleared. Next inquiry will perform a fresh search.\n")
             continue
         elif prompt.lower().startswith("/upload"):
@@ -1016,164 +1208,15 @@ def chat_loop(user: dict[str, Any], session: dict[str, Any]):
                     print(f"\n[ERROR] Document upload failed: {e}\n")
             continue
 
-        # Check for conversational follow-up on active context
-        is_follow_up = False
-        has_active_context = bool(last_combined_context and last_retrieved_sources)
-
         history = auth_service.get_chat_history(session["id"], user["id"])
-        recent_history = history[-6:]
-
-        if has_active_context and recent_history:
-            if is_follow_up_heuristic(prompt):
-                is_follow_up = True
-                intent = {
-                    "intent": "FOLLOW_UP",
-                    "reasoning": "Conversational follow-up on active legal context",
-                    "suggested_provisions": [],
-                }
-                print("\n[Conversational Mode] Reusing active statutory context (zero retrieval delay)...")
-
-        if not is_follow_up:
-            # 1. Intent Classification (with multi-turn context awareness)
-            print("\n[1/5] Classifying query intent...")
-            intent = classify_query_intent(
-                prompt,
-                recent_history=recent_history if has_active_context else None,
-                has_active_context=has_active_context,
-            )
-            intent_type = intent.get("intent", "MIXED")
-
-            if intent_type == "FOLLOW_UP" and has_active_context:
-                is_follow_up = True
-                print("       Domain: FOLLOW_UP (Referencing active discussion)")
-                print("       [Conversational Mode] Reusing active statutory context (zero retrieval delay)...")
-            else:
-                print(f"       Domain: {intent_type}")
-                if intent.get("suggested_provisions"):
-                    print(f"       Suggested Provisions: {intent['suggested_provisions']}")
-
-        if not is_follow_up:
-            # 2. Query Decomposition
-            print("[2/5] Decomposing into sub-queries...")
-            sub_queries = decompose_query(prompt, intent)
-            print(f"       Generated {len(sub_queries)} search angles")
-
-            # 3. Two-Tier Multi-Document Retrieval
-            print("[3/5] Retrieving from Two-Tier Supabase Knowledge Base...")
-            doc_filter = None if chat_mode == "all_laws" else chat_mode
-            candidates = retrieve_multi_query(
-                sub_queries,
-                top_k_per_query=10,
-                document_id=doc_filter,
-                user_prompt=prompt,
-                suggested_provisions=intent.get("suggested_provisions", []),
-            )
-            print(f"       Retrieved {len(candidates)} candidate provisions")
-
-            # Expand constitutional cross-references
-            candidates = expand_with_cross_references(candidates, intent)
-
-            # 4. Scenario-Aware Reranking (with Statutory & Constitutional Quota)
-            print("[4/5] Reranking candidates...")
-            reranked = rerank_candidates(prompt, candidates, intent, top_k=8)
-            print(f"       Top {len(reranked)} provisions selected")
-
-            # Hydrate full parent text
-            hydrated = hydrate_parent_context(reranked)
-            last_retrieved_sources = hydrated
-
-            # 5. Domain-Aware Dynamic Prompt Assembly
-            print("[5/5] Assembling statutory & constitutional prompt...")
-            context_blocks = []
-            citations_metadata = []
-
-            for doc in hydrated:
-                doc_name = doc.get("document_title") or doc.get("document_id", "Nepal Law")
-                ref_name = doc.get("structural_ref") or doc.get("title", "")
-                parent_title = doc.get("parent_title", "")
-                parent_num = doc.get("parent_number")
-                page_num = doc.get("page")
-                content = doc.get("content", "")
-                if doc.get("is_cross_ref"):
-                    scope = doc.get("ref_scope", "INTRA_DOCUMENT")
-                    scope_label = (
-                        "=== [CROSS-DOCUMENT REFERENCE: CITED ACROSS DIFFERENT LEGISLATION] ==="
-                        if scope == "CROSS_DOCUMENT"
-                        else "=== [INTRA-DOCUMENT REFERENCE: CITED WITHIN THE SAME ACT] ==="
-                    )
-                    rel_desc = doc.get("relationship_description") or doc.get("relationship_label") or "Referred statutory provision"
-                    block = (
-                        f"--- SOURCE: {doc_name} | {ref_name} ---\n"
-                        f"{scope_label}\n"
-                        f"LEGAL RELATIONSHIP: {rel_desc}\n"
-                        f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
-                        f"{content}\n"
-                    )
-                else:
-                    block = (
-                        f"--- SOURCE: {doc_name} | {ref_name} [PRIMARY GOVERNING PROVISION] ---\n"
-                        f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
-                        f"{content}\n"
-                    )
-                context_blocks.append(block)
-
-                citations_metadata.append({
-                    "document_id": doc.get("document_id"),
-                    "document_title": doc_name,
-                    "structural_ref": ref_name,
-                    "unit_number": doc.get("unit_number"),
-                    "page": page_num,
-                    "title": doc.get("title"),
-                    "is_cross_ref": doc.get("is_cross_ref", False),
-                    "ref_scope": doc.get("ref_scope", "INTRA_DOCUMENT"),
-                    "relationship_description": doc.get("relationship_description", ""),
-                })
-
-            combined_context = "\n".join(context_blocks)
-            last_combined_context = combined_context
-            last_citations_metadata = citations_metadata
-            last_intent = intent
-        else:
-            combined_context = last_combined_context
-            citations_metadata = last_citations_metadata
-
-        intent_for_prompt = intent if intent.get("intent") != "FOLLOW_UP" else (last_intent or intent)
-        system_prompt = build_system_prompt(intent_for_prompt)
-
-        messages = [{"role": "system", "content": system_prompt}]
-        for h in recent_history:
-            messages.append({"role": h["role"], "content": h["content"]})
-
-        if is_follow_up:
-            user_turn_content = f"""CONVERSATIONAL MODE: Follow-up question / clarification on the active legal scenario.
-
-ACTIVE RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
-{combined_context}
-
-USER FOLLOW-UP / INSTRUCTION:
-{prompt}
-
-Please answer the user's follow-up directly, keeping consistency with the previous analysis and grounding your response in the active statutory context above."""
-        else:
-            user_turn_content = f"""QUERY INTENT: {intent.get('intent', 'MIXED')}
-{f"ANALYSIS FOCUS: {intent.get('reasoning', '')}" if intent.get('reasoning') else ""}
-
-RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
-{combined_context}
-
-USER QUESTION / SCENARIO:
-{prompt}
-
-Please answer the user's question directly and thoroughly with exact Article / Section citations from the context above."""
-
-        messages.append({"role": "user", "content": user_turn_content})
+        turn = prepare_turn(prompt, chat_mode, history[-6:], cache)
 
         # Stream LLM Response
         print("\n" + "=" * 70)
         print("LEGAL AI:")
         print("=" * 70)
         try:
-            ai_response = stream_openrouter(messages)
+            ai_response = stream_openrouter(turn.messages)
         except Exception as e:
             print(f"\n[ERROR] Generation failed: {e}")
             continue
@@ -1190,15 +1233,15 @@ Please answer the user's question directly and thoroughly with exact Article / S
             user_id=user["id"],
             role="assistant",
             content=ai_response,
-            sources=citations_metadata,
+            sources=turn.citations,
         )
 
         # Display Citations Footer
-        if citations_metadata:
+        if turn.citations:
             print("\n------------------------------------------------------------")
             print("PRIMARY LEGAL PROVISIONS APPLIED:")
             seen_refs = set()
-            for c in citations_metadata:
+            for c in turn.citations:
                 ref_key = f"{c.get('document_id')}:{c.get('structural_ref')}"
                 if ref_key not in seen_refs:
                     seen_refs.add(ref_key)

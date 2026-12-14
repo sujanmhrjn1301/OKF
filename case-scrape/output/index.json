@@ -1,0 +1,72 @@
+[
+  {
+    "nkp_page_id": 10616,
+    "decision_no": "11520",
+    "year_bs": "2082",
+    "decision_date_bs": "2081/01/04",
+    "raw_title_ne": "निर्णय नं. ११५२० - जबरजस्ती करणी",
+    "source_url": "https://nkp.gov.np/full_detail/10616",
+    "raw_json": "output\\raw_json\\nkp_10616.json",
+    "raw_pdf_path": "output\\raw_pdfs\\NKP_11520_ne_id10616.pdf",
+    "case_title_en": "State of Nepal v. Rajendra Bahadur Shahi (Cross-Appeals Nos. 074-CR-0171 and 075-CR-0056)",
+    "subject_en": "Rape / Attempt to Rape (जबरजस्ती करणी / उद्योग) under Muluki Ain",
+    "english_json": "output\\english_json\\nkp_10616_en.json",
+    "pdf_path": "output\\pdfs\\NKP_11520_Rape_Attempt_to_Rape_under_Muluki_Ain_id10616.pdf"
+  },
+  {
+    "nkp_page_id": 10615,
+    "decision_no": "11519",
+    "year_bs": "2082",
+    "decision_date_bs": "2080/12/21",
+    "raw_title_ne": "निर्णय नं. ११५१९ - गोली हानी मारेको कर्तव्य ज्यान",
+    "source_url": "https://nkp.gov.np/full_detail/10615",
+    "raw_json": "output\\raw_json\\nkp_10615.json",
+    "raw_pdf_path": "output\\raw_pdfs\\NKP_11519_ne_id10615.pdf",
+    "case_title_en": "Dipendra Kumar Chaudhary et al. (on behalf of Government of Nepal) v. Jagadish Prasad Sah et al. (Criminal Appeal No. 075-CR-2189); Prabesh Kumar Mehta v. Dipendra Kumar Chaudhary et al. (on behalf of Government of Nepal) (Criminal Appeal No. 076-CR-0460)",
+    "subject_en": "Criminal law – shooting by bodyguard – classification of offense as mishap (bhavitavya) vs. intentional murder – sentencing – acquittal of co-accused for attempted murder and dacoity",
+    "english_json": "output\\english_json\\nkp_10615_en.json",
+    "pdf_path": "output\\pdfs\\NKP_11519_Criminal_law_shooting_by_bodyguard_classificatio_id10615.pdf"
+  },
+  {
+    "nkp_page_id": 10614,
+    "decision_no": "11518",
+    "year_bs": "2082",
+    "decision_date_bs": "2081/03/19",
+    "raw_title_ne": "निर्णय नं. ११५१८ - उत्प्रेषण परमादेशलगायत जो चाहिने आदेश गरिपाऊँ",
+    "source_url": "https://nkp.gov.np/full_detail/10614",
+    "raw_json": "output\\raw_json\\nkp_10614.json",
+    "raw_pdf_path": "output\\raw_pdfs\\NKP_11518_ne_id10614.pdf",
+    "case_title_en": "Advocate Sanyojita Acharya vs. Kathmandu Metropolitan City",
+    "subject_en": "Writ petition for certiorari and mandamus challenging Kathmandu Metropolitan City's notice prohibiting street vending on footpaths, seeking protection of street vendors' constitutional rights to livelihood, dignity, and employment",
+    "english_json": "output\\english_json\\nkp_10614_en.json",
+    "pdf_path": "output\\pdfs\\NKP_11518_Writ_petition_for_certiorari_and_mandamus_challe_id10614.pdf"
+  },
+  {
+    "nkp_page_id": 10613,
+    "decision_no": "11517",
+    "year_bs": "2082",
+    "decision_date_bs": "2080/10/04",
+    "raw_title_ne": "निर्णय नं. ११५१७ - उत्प्रेषणसमेत",
+    "source_url": "https://nkp.gov.np/full_detail/10613",
+    "raw_json": "output\\raw_json\\nkp_10613.json",
+    "raw_pdf_path": "output\\raw_pdfs\\NKP_11517_ne_id10613.pdf",
+    "case_title_en": "Archana Maharjan (Dangol) vs. Sabin Dangol",
+    "subject_en": "Certiorari and Mandamus – Maintenance and Partition Cases – Procedural Fairness and Right to Fair Hearing",
+    "english_json": "output\\english_json\\nkp_10613_en.json",
+    "pdf_path": "output\\pdfs\\NKP_11517_Certiorari_and_Mandamus_Maintenance_and_Partitio_id10613.pdf"
+  },
+  {
+    "nkp_page_id": 10612,
+    "decision_no": "11516",
+    "year_bs": "2082",
+    "decision_date_bs": "2080/11/02",
+    "raw_title_ne": "निर्णय नं. ११५१६ - सम्पत्ति शुद्धीकरण",
+    "source_url": "https://nkp.gov.np/full_detail/10612",
+    "raw_json": "output\\raw_json\\nkp_10612.json",
+    "raw_pdf_path": "output\\raw_pdfs\\NKP_11516_ne_id10612.pdf",
+    "case_title_en": "Ravish Chandra Pathak vs. Government of Nepal (Asset Laundering Investigation Department)",
+    "subject_en": "Money Laundering",
+    "english_json": "output\\english_json\\nkp_10612_en.json",
+    "pdf_path": "output\\pdfs\\NKP_11516_Money_Laundering_id10612.pdf"
+  }
+]

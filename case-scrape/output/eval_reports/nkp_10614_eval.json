@@ -1,0 +1,46 @@
+{
+  "nkp_page_id": 10614,
+  "decision_no": "11518",
+  "case_title": "Advocate Sanyojita Acharya vs. Kathmandu Metropolitan City",
+  "source_url": "https://nkp.gov.np/full_detail/10614",
+  "evaluated_at": "2026-12-13T19:49:19.269275+00:00",
+  "final_verdict": "FAIL",
+  "overall_score_100": 95,
+  "deterministic": {
+    "passed": true,
+    "is_sensitive_case": false,
+    "nepali_chars": 30900,
+    "english_body_chars": 4818,
+    "critical_issues": [],
+    "warnings": []
+  },
+  "llm_judge": {
+    "scores": {
+      "factual_fidelity": 4,
+      "ratio_decidendi_accuracy": 5,
+      "statutory_citation_accuracy": 5,
+      "legal_terminology": 5,
+      "holding_and_completeness": 5,
+      "privacy_compliance": 5
+    },
+    "overall_score_100": 95,
+    "verdict": "PASS",
+    "critical_errors": [
+      "The translation states 'The Court issued interim orders on 2079/12/05' but the original Nepali order of that date only scheduled a hearing on the interim relief application (दुवै पक्षलाई अन्तरिम आदेश सम्बन्धमा छलफलको पेसी तोकी), it did not issue an interim order."
+    ],
+    "missing_details": [
+      "Petitioner's permanent address (Baglung, Badigad Rural Municipality-5) omitted; only current residence (Tokha-6) mentioned.",
+      "The original judgment notes the Court's order of 2079/12/05 was for hearing on interim relief, not issuance of interim orders."
+    ],
+    "terminology_suggestions": [
+      "उत्प्रेषण परमादेश -> certiorari (accurate)",
+      "परमादेश -> mandamus (accurate)",
+      "जो चाहिने आदेश -> such other orders as may be required (translation uses 'writ of mandamus to compel action' which conflates the two; better to keep distinct)",
+      "सडकपेटी -> footpath / sidewalk (used correctly)",
+      "फोहोरमैला व्यवस्थापन ऐन -> Solid Waste Management Act (correct)",
+      "स्थानीय सरकार सञ्चालन ऐन -> Local Government Operation Act (correct)",
+      "फैसला कार्यान्वयन निर्देशनालय -> Judgment Execution Directorate (correct)"
+    ],
+    "auditor_summary": "The translation is of high quality, accurately capturing the Court's reasoning, statutory citations, comparative jurisprudence, and all five directive orders. A minor but clear factual error occurs regarding the 2079/12/05 order (hearing scheduled vs. interim order issued). No hallucinated statutes, privacy leaks, or omissions of legal principles. Overall, publication-grade with one correctable inaccuracy."
+  }
+}
