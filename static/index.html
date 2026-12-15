@@ -2576,20 +2576,20 @@ function renderMarkdown(md) {
   });
 
   // 5. Unordered Lists
-  h = h.replace(/(?:^[*-] .*(?:\n|$))+/gm, (list) => {
-    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[*-] /, "")}</li>`).join("");
+  h = h.replace(/(?:^[ \t]*[*-] .*(?:\n|$))+/gm, (list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[ \t]*[*-] /, "")}</li>`).join("");
     return `<ul class="legal-list">${items}</ul>`;
   });
 
   // 6. Ordered Lists
-  h = h.replace(/(?:^\d+\. .*(?:\n|$))+/gm, (list) => {
-    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^\d+\. /, "")}</li>`).join("");
+  h = h.replace(/(?:^[ \t]*\d+\. .*(?:\n|$))+/gm, (list) => {
+    const items = list.trim().split("\n").map(l => `<li>${l.replace(/^[ \t]*\d+\. /, "")}</li>`).join("");
     return `<ol class="legal-list">${items}</ol>`;
   });
 
-  // 7. Bold and Italic
-  h = h.replace(/\*\*([^*]+)\*\*/g, '<strong style="color:var(--text-primary);font-weight:600;">$1</strong>');
-  h = h.replace(/\*([^*]+)\*/g, '<em style="color:var(--text-assistant);">$1</em>');
+  // 7. Bold and Italic (single-line bounded so a stray * never italicizes whole paragraphs)
+  h = h.replace(/\*\*([^*\n]+)\*\*/g, '<strong style="color:var(--text-primary);font-weight:600;">$1</strong>');
+  h = h.replace(/\*([^*\n]+)\*/g, '<em style="color:var(--text-assistant);">$1</em>');
 
   // 8. Inline Code
   h = h.replace(/`([^`]+)`/g, '<code style="background:var(--sand-surface);color:var(--sand-primary);padding:0.15rem 0.4rem;border-radius:4px;font-size:0.83rem;">$1</code>');

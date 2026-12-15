@@ -1,0 +1,37 @@
+{
+  "total_cases": 87,
+  "total_chunks": 306,
+  "cases_with_split_sections": 36,
+  "min_chunk_chars": 709,
+  "avg_chunk_chars": 2434,
+  "max_chunk_chars": 3495,
+  "section_counts": {
+    "ratio_decidendi": 87,
+    "facts_and_issues": 93,
+    "reasoning_and_holding": 126
+  },
+  "domain_counts": {
+    "cyber_media_privacy_rti": 7,
+    "land_property_and_tenancy": 7,
+    "anti_corruption_and_governance": 7,
+    "tax_customs_and_revenue": 7,
+    "civil_contract_and_tort": 7,
+    "corporate_ip_and_consumer": 7,
+    "labor_and_civil_service": 7,
+    "women_children_and_gender": 7,
+    "banking_finance_and_aml": 6,
+    "family_and_succession": 6,
+    "constitutional_and_writs": 6,
+    "criminal_and_narcotics": 5,
+    "general_law": 5,
+    "admin_local_and_elections": 3
+  },
+  "total_statute_edges": 170,
+  "edges_by_statute": {
+    "constitution": 106,
+    "criminal_procedure": 32,
+    "national_penal_code": 19,
+    "banking_offence_and_punishment_act": 8,
+    "electronic_transaction_act": 5
+  }
+}

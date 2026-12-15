@@ -25,6 +25,7 @@ import re
 import sys
 import warnings
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -60,10 +61,12 @@ CRIMINAL_PROC_DIR = BASE_DIR / "data" / "okf" / "criminal_procedure"
 ARTICLE_GRAPH_PATH = CONSTITUTION_DIR / "article_graph.json"
 
 
-def get_query_embedding(text: str) -> list[float] | None:
-    """Generate 1536-dim embedding for query via OpenRouter API; return None if unavailable."""
+def get_query_embeddings_batch(texts: list[str]) -> list[list[float] | None]:
+    """Generate 1536-dim embeddings for multiple queries in a single OpenRouter API request."""
+    if not texts:
+        return []
     if not OPENROUTER_API_KEY:
-        return None
+        return [None] * len(texts)
 
     url = "https://openrouter.ai/api/v1/embeddings"
     headers = {
@@ -72,16 +75,24 @@ def get_query_embedding(text: str) -> list[float] | None:
     }
     payload = {
         "model": EMBEDDING_MODEL,
-        "input": text,
+        "input": texts,
         "dimensions": EMBEDDING_DIMENSIONS,
     }
     try:
         resp = requests.post(url, headers=headers, json=payload, timeout=20)
         if resp.status_code == 200:
-            return resp.json()["data"][0]["embedding"]
+            items = sorted(resp.json().get("data", []), key=lambda x: x.get("index", 0))
+            if len(items) == len(texts):
+                return [item.get("embedding") for item in items]
     except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
         pass
-    return None
+    return [None] * len(texts)
+
+
+def get_query_embedding(text: str) -> list[float] | None:
+    """Generate 1536-dim embedding for a single query via OpenRouter API; return None if unavailable."""
+    res = get_query_embeddings_batch([text])
+    return res[0] if res else None
 
 
 def get_rerank_model():
@@ -392,9 +403,12 @@ def retrieve_hybrid_candidates(
     query: str,
     top_k: int = 15,
     document_id: str | None = None,
+    query_emb: list[float] | None = None,
+    skip_embed: bool = False,
 ) -> list[dict[str, Any]]:
     """Retrieve candidates using PostgreSQL Hybrid Search (Dense pgvector when available + FTS + RRF)."""
-    query_emb = get_query_embedding(query)
+    if query_emb is None and not skip_embed:
+        query_emb = get_query_embedding(query)
     filter_doc = document_id if (document_id and document_id != "all_laws") else None
 
     conn = auth_service.get_db_connection()
@@ -413,7 +427,8 @@ def retrieve_hybrid_candidates(
             (query, str(query_emb) if query_emb is not None else None, top_k, filter_doc),
         )
         rows = cur.fetchall()
-        results = [dict(r) for r in rows]
+        # Keep primary statutory pool free of precedents (precedents are retrieved in their own dedicated pass)
+        results = [dict(r) for r in rows if r.get("doc_category") != "precedent"]
     except Exception as e:
         print(f"  [RETRIEVAL ERROR] {e}")
         results = []
@@ -430,8 +445,9 @@ def retrieve_multi_query(
     document_id: str | None = None,
     user_prompt: str = "",
     suggested_provisions: list[str] | None = None,
+    precomputed_embeddings: list[list[float] | None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run retrieval with targeted exact-provision pre-fetching and sub-query deduplication."""
+    """Run retrieval with targeted exact-provision pre-fetching and parallel sub-query search."""
     all_candidates: dict[int, dict[str, Any]] = {}
 
     # 1. Direct Metadata Provision Retrieval (Targeted Injection)
@@ -441,22 +457,39 @@ def retrieve_multi_query(
         for ec in exact_chunks:
             all_candidates[ec["id"]] = ec
 
-    # 2. Hybrid vector search across decomposed sub-queries
-    for sq in sub_queries:
-        candidates = retrieve_hybrid_candidates(sq, top_k=top_k_per_query, document_id=document_id)
-        for c in candidates:
-            doc_id = c.get("id")
-            if doc_id is not None:
-                existing = all_candidates.get(doc_id)
-                if existing is None:
-                    c["retrieval_count"] = 1
-                    all_candidates[doc_id] = c
-                else:
-                    existing["retrieval_count"] = existing.get("retrieval_count", 1) + 1
-                    existing_score = existing.get("rrf_score", 0)
-                    new_score = c.get("rrf_score", 0)
-                    if new_score > existing_score:
-                        existing["rrf_score"] = new_score
+    # 2. Single batched embedding call (unless already precomputed) + parallel hybrid DB lookups
+    embeddings = (
+        precomputed_embeddings
+        if precomputed_embeddings is not None and len(precomputed_embeddings) == len(sub_queries)
+        else get_query_embeddings_batch(sub_queries)
+    )
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(sub_queries)))) as pool:
+        futures = [
+            pool.submit(
+                retrieve_hybrid_candidates,
+                sq,
+                top_k_per_query,
+                document_id,
+                emb,
+                True,
+            )
+            for sq, emb in zip(sub_queries, embeddings)
+        ]
+        for fut in futures:
+            for c in fut.result():
+                doc_id = c.get("id")
+                if doc_id is not None:
+                    existing = all_candidates.get(doc_id)
+                    if existing is None:
+                        c["retrieval_count"] = 1
+                        all_candidates[doc_id] = c
+                    else:
+                        existing["retrieval_count"] = existing.get("retrieval_count", 1) + 1
+                        existing_score = existing.get("rrf_score", 0)
+                        new_score = c.get("rrf_score", 0)
+                        if new_score > existing_score:
+                            existing["rrf_score"] = new_score
 
     # Sort with exact matches guaranteed at top
     sorted_candidates = sorted(
@@ -687,28 +720,165 @@ def hydrate_parent_context(child_chunks: list[dict[str, Any]]) -> list[dict[str,
     return hydrated
 
 
+def _search_precedent_candidates(
+    query: str,
+    query_emb: list[float] | None,
+    top_k: int = 2,
+) -> dict[str, dict[str, Any]]:
+    """Run hybrid search filtered to doc_category = 'precedent' using a precomputed embedding."""
+    section_priority = {"ratio_decidendi": 3, "reasoning_and_holding": 2, "facts_and_issues": 1}
+    by_case: dict[str, dict[str, Any]] = {}
+    conn = auth_service.get_db_connection()
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    try:
+        cur.execute(
+            """
+            SELECT * FROM knowledge.hybrid_search_documents(
+                query_text := %s,
+                query_embedding := %s::vector,
+                match_count := %s,
+                filter_doc_category := 'precedent'
+            );
+            """,
+            (query, str(query_emb) if query_emb is not None else None, max(6, top_k * 3)),
+        )
+        for row in cur.fetchall():
+            item = dict(row)
+            sim = float(item.get("similarity") or 0.0)
+            fts = float(item.get("fts_rank") or 0.0)
+            rrf = float(item.get("rrf_score") or 0.0)
+            # Relevance floor so unrelated cases are never forced into answers
+            if sim < 0.34 and fts < 0.04 and rrf < 0.012:
+                continue
+            item["case_score"] = rrf + (0.015 if item.get("doc_type") == "ratio_decidendi" else 0.0)
+            doc_id = str(item.get("document_id") or "")
+            existing = by_case.get(doc_id)
+            if existing is None or (
+                section_priority.get(item.get("doc_type", ""), 0),
+                item["case_score"],
+            ) > (
+                section_priority.get(existing.get("doc_type", ""), 0),
+                existing.get("case_score", 0.0),
+            ):
+                by_case[doc_id] = item
+    except Exception as e:
+        print(f"  [CASE SEARCH ERROR] {e}")
+    finally:
+        cur.close()
+        conn.close()
+    return by_case
+
+
+def retrieve_relevant_cases(
+    query: str,
+    statutory_provisions: list[dict[str, Any]],
+    top_k: int = 2,
+    query_emb: list[float] | None = None,
+    precomputed_case_map: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Merge parallel precedent hybrid-search candidates with citation-graph lookups
+    linking retrieved statutory provisions -> Supreme Court cases that interpreted them.
+    Returns [] cleanly if no cases are ingested or none meet relevance thresholds.
+    """
+    if precomputed_case_map is not None:
+        by_case = dict(precomputed_case_map)
+    else:
+        if query_emb is None:
+            query_emb = get_query_embedding(query)
+        by_case = _search_precedent_candidates(query, query_emb, top_k=top_k)
+
+    # Statute-to-case graph lookup (cases that explicitly interpreted retrieved provisions)
+    statute_pairs = list(
+        {
+            (str(p.get("document_id")), int(p["unit_number"]))
+            for p in statutory_provisions
+            if p.get("document_id")
+            and p.get("unit_number") is not None
+            and p.get("doc_category") != "precedent"
+        }
+    )
+    if statute_pairs:
+        conn = auth_service.get_db_connection()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        try:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (e.source_document_id)
+                    c.id, c.document_id, d.title AS document_title, d.doc_category,
+                    c.structural_ref, c.unit_number, c.parent_number, c.parent_title,
+                    c.doc_type, c.title, c.content, c.file_path, c.page, c.tags, c.metadata,
+                    e.target_document_id, e.target_unit_number, e.metadata AS edge_metadata
+                FROM knowledge.citation_edges e
+                JOIN knowledge.documents d ON d.id = e.source_document_id AND d.doc_category = 'precedent'
+                JOIN knowledge.document_chunks c ON c.document_id = d.id
+                WHERE e.relation_type = 'interprets_provision'
+                  AND (e.target_document_id, e.target_unit_number) IN %s
+                ORDER BY e.source_document_id,
+                    CASE c.doc_type
+                        WHEN 'ratio_decidendi' THEN 1
+                        WHEN 'reasoning_and_holding' THEN 2
+                        ELSE 3
+                    END,
+                    c.chunk_index
+                LIMIT %s;
+                """,
+                (tuple(statute_pairs), max(4, top_k * 2)),
+            )
+            for row in cur.fetchall():
+                item = dict(row)
+                doc_id = str(item.get("document_id") or "")
+                edge_meta = item.get("edge_metadata") or {}
+                rel_label = edge_meta.get("relationship_label") or (
+                    f"Interprets {item.get('target_document_id')} provision {item.get('target_unit_number')}"
+                )
+                if doc_id in by_case:
+                    # Boost cases that match BOTH the query AND the governing statute
+                    by_case[doc_id]["case_score"] = by_case[doc_id].get("case_score", 0.0) + 0.05
+                    by_case[doc_id]["relationship_description"] = rel_label
+                else:
+                    item["case_score"] = 0.018
+                    item["relationship_description"] = rel_label
+                    by_case[doc_id] = item
+        except Exception as e:
+            print(f"  [CASE GRAPH ERROR] {e}")
+        finally:
+            cur.close()
+            conn.close()
+
+    ranked_cases = sorted(by_case.values(), key=lambda x: x.get("case_score", 0.0), reverse=True)
+    return ranked_cases[:top_k]
+
+
 # ============================================================================
 # LAYER 5: Domain-Aware Dynamic Prompt Assembly
 # ============================================================================
 
-BASE_SYSTEM_PROMPT = """You are "Samvidhan & Nyaya AI", an authoritative and expert Legal AI Assistant specialized in the Laws of Nepal:
-1. The Constitution of Nepal (2015 / 2072)
-2. The National Criminal Procedure (Code) Act, 2017 (Muluki Faujdari Karyavidhi Samhita, 2074)
+BASE_SYSTEM_PROMPT = """You are "Adhikar", an authoritative and expert Legal AI Assistant specialized in the Laws of Nepal (the Constitution of Nepal 2015/2072, National Penal Code 2017/2074, National Criminal Procedure Code 2017/2074, and Nepal's statutory Acts) and Supreme Court of Nepal Precedents (Nepal Kanoon Patrika / NKP).
 
-Your mission is to provide rigorous, clear, and highly accurate statutory and constitutional legal analysis under Nepali jurisprudence.
+Your mission is to provide rigorous, clear, and highly accurate legal analysis that connects statutory provisions to real-world Supreme Court decisions whenever relevant precedents are retrieved.
 
-STRICT LEGAL CITATION RULES:
-1. CITATION NOTATION:
-   - For Constitution: Cite as "Article {N}({clause}) (Constitution of Nepal, Part {P}, Page {Page})" (e.g., "Article 20(3) (Page 11)").
-   - For Criminal Procedure: Cite as "Section {N}({sub-section}) (National Criminal Procedure Code, Chapter {C}, Page {Page})" (e.g., "Section 14(1) (Page 20)").
-2. STRICT GROUNDING: Base all legal findings, timeframes, and procedural steps directly on the retrieved text. Never extrapolate, contradict, or invent legal rules not supported by the retrieved statutory context.
-3. FIDELITY TO STATUTORY WORDING: Preserve exact legal thresholds (e.g., 24-hour court presentation, sunrise-to-sunset search limitations, mandatory deeds/witnesses).
-4. NESTED LAW SYNTHESIS: When cross-referenced provisions or statutory schedules are provided in context, synthesize them as a coherent legal chain (e.g., explain how the Section connects to the Schedule form or Constitutional Article) without diluting the primary rule.
-5. CLEAR SEPARATION: Explicitly distinguish between constitutional fundamental rights and statutory procedural requirements.
-6. EXPLICIT STATUTORY ATTRIBUTION (INTRA vs CROSS-DOCUMENT):
-   - You must make the relationship and statutory origin 100% explicit. Clarify whether a referenced provision is within the SAME document or a DIFFERENT Act/Constitution.
-   - If INTRA-DOCUMENT: Explicitly state that it refers to a provision within the same Act (e.g., "Section 18 refers to Section 16(5) within the Criminal Procedure Code").
-   - If CROSS-DOCUMENT: Explicitly name the exact foreign legislation, article/section, and clause (e.g., "Section 96 refers to Article 134(1) of the Constitution of Nepal", or "Article 28 refers to Section X, Clause Y of the Privacy Act"). Never cite a cross-referenced section without naming its governing Act.
+STRICT LEGAL CITATION & SYNTHESIS RULES:
+1. MANDATORY INLINE IN-TEXT CITATIONS:
+   - Every legal rule, right, penalty, timeframe, or procedural requirement you state MUST include an explicit inline in-text citation right inside the sentence where it is used—never leave legal claims uncited.
+   - For Constitution: cite inline as `Article {N}({clause}), Constitution of Nepal` (add `, Page {Page}` when page is provided).
+   - For Statutes/Codes: cite inline as `Section {N}({sub-section}), {Act Name}` (add `, Chapter {C}, Page {Page}` when provided).
+   - For Supreme Court Cases (NKP): cite inline as `{Short Case Title}, NKP {Year} BS, Decision No. {No.}` (e.g., `Consumer Rights Protection Forum Nepal v. Government of Nepal, NKP 2080 BS, Decision No. 11041`).
+2. STRICT GROUNDING: Base all statutory rules, thresholds, and case holdings strictly on the retrieved text. Never extrapolate, contradict, or invent statutes or case numbers not present in the retrieved context.
+3. FIDELITY TO STATUTORY WORDING: Preserve exact legal thresholds (e.g., 24-hour court presentation, sunrise-to-sunset search limitations, penalties, mandatory deeds/witnesses).
+4. NESTED LAW SYNTHESIS: When cross-referenced provisions or schedules are provided, synthesize them as a coherent legal chain without diluting the primary rule.
+5. EXPLICIT STATUTORY ATTRIBUTION (INTRA vs CROSS-DOCUMENT):
+   - Clarify whether a referenced provision is within the SAME Act or a DIFFERENT Act/Constitution, always naming the governing Act.
+6. CONNECTING STATUTES TO REAL-WORLD SUPREME COURT CASES (SCANNABLE EXECUTIVE FORMAT):
+   - NEVER write a single giant wall-of-text paragraph. Always use clean `###` Markdown headings and short bullet points so the answer is immediately scannable.
+   - Retrieval provides two parts: **PART 1: Laws & Statutes** and (when available) **PART 2: Related Real-World Supreme Court Cases (NKP)**.
+   - In the statutory sections, state the governing law clearly with inline in-text statutory citations—and where a retrieved case directly interprets a rule, add a brief inline pointer (e.g., *(see `NKP 2082 BS, Dec. No. 11520`)*).
+   - Whenever **PART 2** contains relevant Supreme Court case(s), you MUST present them in a dedicated `### How the Supreme Court Has Applied This` section using a Markdown blockquote card (`>`) for each case in this exact concise format:
+     > **[Case Title]** — *NKP [Year] BS, Decision No. [No.] ([Court & Bench], [Decision Date BS])*
+     > - **What Happened:** 1–2 crisp sentences summarizing the real-world facts.
+     > - **What the Court Held:** 1–2 crisp sentences stating the binding legal principle (ratio decidendi) and outcome.
+     > - **Connection to the Law:** 1 sentence explicitly linking how this judgment applied or interpreted the governing statute(s) from PART 1.
+   - If **PART 2** is not present in the retrieved context, or if none of the retrieved cases genuinely relates to the user's question, do NOT fabricate, guess, or force a case—simply omit the `### How the Supreme Court Has Applied This` section.
 """
 
 DOMAIN_INSTRUCTIONS = {
@@ -793,6 +963,8 @@ def iter_openrouter_tokens(messages: list[dict[str, str]]) -> Iterator[str]:
     if resp.status_code != 200:
         raise RuntimeError(f"OpenRouter API error {resp.status_code}: {resp.text}")
 
+    # OpenRouter SSE omits charset=utf-8; force UTF-8 so smart quotes, dashes, and Devanagari never mojibake.
+    resp.encoding = "utf-8"
     for line in resp.iter_lines(decode_unicode=True):
         if not line or not line.startswith("data: "):
             continue
@@ -934,8 +1106,9 @@ class PreparedTurn:
 
 
 def assemble_context(hydrated: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
-    """Render hydrated provisions into prompt context blocks plus citation metadata."""
-    context_blocks = []
+    """Render hydrated statutory provisions and real Supreme Court precedents into two-part prompt context."""
+    statute_blocks: list[str] = []
+    precedent_blocks: list[str] = []
     citations_metadata = []
 
     for doc in hydrated:
@@ -945,7 +1118,17 @@ def assemble_context(hydrated: list[dict[str, Any]]) -> tuple[str, list[dict[str
         parent_num = doc.get("parent_number")
         page_num = doc.get("page")
         content = doc.get("content", "")
-        if doc.get("is_cross_ref"):
+        if doc.get("doc_category") == "precedent":
+            rel_desc = doc.get("relationship_description") or ""
+            rel_line = f"STATUTORY CONNECTION: {rel_desc}\n" if rel_desc else ""
+            block = (
+                f"--- SOURCE: {doc_name} | {ref_name} ---\n"
+                f"=== [REAL SUPREME COURT PRECEDENT (NEPAL KANOON PATRIKA)] ===\n"
+                f"{rel_line}"
+                f"{content}\n"
+            )
+            precedent_blocks.append(block)
+        elif doc.get("is_cross_ref"):
             scope = doc.get("ref_scope", "INTRA_DOCUMENT")
             scope_label = (
                 "=== [CROSS-DOCUMENT REFERENCE: CITED ACROSS DIFFERENT LEGISLATION] ==="
@@ -960,13 +1143,14 @@ def assemble_context(hydrated: list[dict[str, Any]]) -> tuple[str, list[dict[str
                 f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
                 f"{content}\n"
             )
+            statute_blocks.append(block)
         else:
             block = (
                 f"--- SOURCE: {doc_name} | {ref_name} [PRIMARY GOVERNING PROVISION] ---\n"
                 f"Governing Act: {doc_name} | Chapter/Part: {parent_title} (No. {parent_num}) | Citation: {ref_name} | Page: {page_num}\n"
                 f"{content}\n"
             )
-        context_blocks.append(block)
+            statute_blocks.append(block)
 
         citations_metadata.append({
             "document_id": doc.get("document_id"),
@@ -976,12 +1160,22 @@ def assemble_context(hydrated: list[dict[str, Any]]) -> tuple[str, list[dict[str
             "page": page_num,
             "title": doc.get("title"),
             "content": content,
+            "doc_category": doc.get("doc_category", "act"),
             "is_cross_ref": doc.get("is_cross_ref", False),
             "ref_scope": doc.get("ref_scope", "INTRA_DOCUMENT"),
             "relationship_description": doc.get("relationship_description", ""),
         })
 
-    return "\n".join(context_blocks), citations_metadata
+    sections: list[str] = []
+    if statute_blocks:
+        sections.append("================ PART 1: RETRIEVED LAWS & STATUTES ================\n" + "\n".join(statute_blocks))
+    if precedent_blocks:
+        sections.append(
+            "================ PART 2: RELATED REAL-WORLD SUPREME COURT CASES (NKP) ================\n"
+            + "\n".join(precedent_blocks)
+        )
+
+    return "\n\n".join(sections), citations_metadata
 
 
 def _resolve_intent(
@@ -1025,16 +1219,26 @@ def _retrieve_fresh_context(prompt: str, intent: dict[str, Any], chat_mode: str,
     sub_queries = decompose_query(prompt, intent)
     print(f"       Generated {len(sub_queries)} search angles")
 
-    print("[3/5] Retrieving from Two-Tier Supabase Knowledge Base...")
+    print("[3/5] Retrieving Statutes + Real Supreme Court Cases in parallel (1 batched embedding)...")
     doc_filter = None if chat_mode == "all_laws" else chat_mode
-    candidates = retrieve_multi_query(
-        sub_queries,
-        top_k_per_query=10,
-        document_id=doc_filter,
-        user_prompt=prompt,
-        suggested_provisions=intent.get("suggested_provisions", []),
-    )
-    print(f"       Retrieved {len(candidates)} candidate provisions")
+    batched_embs = get_query_embeddings_batch(sub_queries)
+    primary_emb = batched_embs[0] if batched_embs else None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statute_future = pool.submit(
+            retrieve_multi_query,
+            sub_queries,
+            10,
+            doc_filter,
+            prompt,
+            intent.get("suggested_provisions", []),
+            batched_embs,
+        )
+        case_future = pool.submit(_search_precedent_candidates, prompt, primary_emb, 2)
+        candidates = statute_future.result()
+        precomputed_case_map = case_future.result()
+
+    print(f"       Retrieved {len(candidates)} candidate provisions & {len(precomputed_case_map)} precedent candidates")
 
     candidates = expand_with_cross_references(candidates, intent)
 
@@ -1044,7 +1248,18 @@ def _retrieve_fresh_context(prompt: str, intent: dict[str, Any], chat_mode: str,
 
     hydrated = hydrate_parent_context(reranked)
 
-    print("[5/5] Assembling statutory & constitutional prompt...")
+    relevant_cases = retrieve_relevant_cases(
+        prompt,
+        hydrated,
+        top_k=2,
+        query_emb=primary_emb,
+        precomputed_case_map=precomputed_case_map,
+    )
+    if relevant_cases:
+        print(f"       Connected {len(relevant_cases)} relevant Supreme Court precedent(s)")
+        hydrated = hydrated + relevant_cases
+
+    print("[5/5] Assembling statutory, constitutional & precedent prompt...")
     combined_context, citations_metadata = assemble_context(hydrated)
     cache.sources = hydrated
     cache.combined_context = combined_context
@@ -1065,24 +1280,26 @@ def _build_messages(
     if is_follow_up:
         user_turn_content = f"""CONVERSATIONAL MODE: Follow-up question / clarification on the active legal scenario.
 
-ACTIVE RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
+ACTIVE RETRIEVED LEGAL CONTEXT (LAWS, STATUTES & REAL SUPREME COURT CASES):
 {combined_context}
 
 USER FOLLOW-UP / INSTRUCTION:
 {prompt}
 
-Please answer the user's follow-up directly, keeping consistency with the previous analysis and grounding your response in the active statutory context above."""
+Please answer the user's follow-up directly, keeping consistency with the previous analysis and grounding every legal point with inline in-text citations to the statutes and (where relevant) Supreme Court precedents above."""
     else:
         user_turn_content = f"""QUERY INTENT: {intent.get('intent', 'MIXED')}
 {f"ANALYSIS FOCUS: {intent.get('reasoning', '')}" if intent.get('reasoning') else ""}
 
-RETRIEVED LEGAL CONTEXT (CONSTITUTION & STATUTES):
+RETRIEVED LEGAL CONTEXT:
 {combined_context}
 
 USER QUESTION / SCENARIO:
 {prompt}
 
-Please answer the user's question directly and thoroughly with exact Article / Section citations from the context above."""
+Please answer the user's question clearly using clean `###` headings and concise bullet points (never a single dense paragraph):
+1. Explain the governing laws/statutes from PART 1 with inline in-text Article/Section citations right inside your prose.
+2. If PART 2 contains relevant real-world Supreme Court case(s), weave a brief inline citation where relevant AND present each case under `### How the Supreme Court Has Applied This` as a clean blockquote (`>`) card with **What Happened**, **What the Court Held**, and **Connection to the Law**. If PART 2 is absent or no case genuinely applies, omit that section cleanly."""
 
     messages.append({"role": "user", "content": user_turn_content})
     return messages

@@ -336,7 +336,7 @@ def ingest_pdf_act(conn, pdf_path: Path, force: bool = False) -> None:
 
 
 def backfill_missing_embeddings(conn, batch_size: int = 40) -> int:
-    """Compute and update embeddings for any knowledge.document_chunks rows where embedding IS NULL."""
+    """Compute and commit embeddings incrementally for any knowledge.document_chunks rows where embedding IS NULL."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -352,28 +352,35 @@ def backfill_missing_embeddings(conn, batch_size: int = 40) -> int:
         print("[BACKFILL] All knowledge.document_chunks already have embeddings.")
         return 0
 
-    print(f"[BACKFILL] Attempting embedding backfill for {len(missing_rows)} chunks...")
-    texts = [f"{title}\n\n{content}" for _, title, content in missing_rows]
-    embeddings = embed_chunks(texts, batch_size=batch_size)
+    total = len(missing_rows)
+    print(f"[BACKFILL] Embedding {total} chunks in incremental batches of {batch_size}...")
+    updated_total = 0
 
-    updates = [
-        (str(emb), row_id)
-        for (row_id, _, _), emb in zip(missing_rows, embeddings)
-        if emb is not None
-    ]
-    if not updates:
-        print("[BACKFILL] OpenRouter embeddings unavailable; keeping NULL embeddings (FTS remains active).")
-        return 0
+    for start in range(0, total, batch_size):
+        batch = missing_rows[start : start + batch_size]
+        texts = [f"{title}\n\n{content}" for _, title, content in batch]
+        embeddings = embed_chunks(texts, batch_size=batch_size)
 
-    with conn.cursor() as cur:
-        psycopg2.extras.execute_batch(
-            cur,
-            "UPDATE knowledge.document_chunks SET embedding = %s::vector WHERE id = %s;",
-            updates,
-            page_size=100,
-        )
-    print(f"[BACKFILL] Updated {len(updates)} chunk embeddings.")
-    return len(updates)
+        updates = [
+            (str(emb), row_id)
+            for (row_id, _, _), emb in zip(batch, embeddings)
+            if emb is not None
+        ]
+        if not updates:
+            print(f"[BACKFILL] Batch {start + 1}-{start + len(batch)} unavailable; stopping early (committed {updated_total}/{total}).")
+            break
+
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_batch(
+                cur,
+                "UPDATE knowledge.document_chunks SET embedding = %s::vector WHERE id = %s;",
+                updates,
+                page_size=100,
+            )
+        updated_total += len(updates)
+        print(f"[BACKFILL] Committed {updated_total}/{total} chunk embeddings.")
+
+    return updated_total
 
 
 def verify_knowledge_base(conn) -> dict[str, Any]:
@@ -390,6 +397,7 @@ def verify_knowledge_base(conn) -> dict[str, Any]:
                 COUNT(c.embedding) AS embedded_chunks
             FROM knowledge.documents d
             LEFT JOIN knowledge.document_chunks c ON d.id = c.document_id
+            WHERE d.doc_category != 'precedent'
             GROUP BY d.id, d.doc_category, d.total_chunks
             ORDER BY d.id;
             """
