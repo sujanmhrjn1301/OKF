@@ -2,12 +2,17 @@
 .env
 .env.*
 *.env
+**/.env
+**/.env.*
+!.env.example
 
 # Python Bytecode & Cache
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 *.pyd
+.pytest_cache/
 
 # Python Virtual Environments
 venv/
@@ -32,8 +37,21 @@ desktop.ini
 *.tmp
 temp/
 tmp/
+scratch/
+user_vault_files/
 
 # Distribution & Build
 build/
 dist/
 *.egg-info/
+
+# Scraped Outputs
+case-scrape/output/
+
+# Local Notes & Training Datasets
+AGENTS.md
+agents.md
+questions.md
+security.md
+train.jsonl
+val.jsonl

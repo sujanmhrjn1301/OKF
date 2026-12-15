@@ -6,31 +6,7 @@ db_schema.py -- Setup Supabase Database Schemas and Tables for:
 4. Chat History (Per-user conversations and message history with sources)
 """
 
-import os
-import psycopg2
-from dotenv import load_dotenv
-from pathlib import Path
-
-load_dotenv(Path(__file__).with_name(".env"))
-
-DB_HOST = os.getenv("SUPABASE_DB_HOST", "")
-DB_PORT = int(os.getenv("SUPABASE_DB_PORT", "5432"))
-DB_NAME = os.getenv("SUPABASE_DB_NAME", "postgres")
-DB_USER = os.getenv("SUPABASE_DB_USER", "postgres")
-DB_PASSWORD = os.getenv("SUPABASE_DB_PASSWORD", "")
-
-
-def get_db_connection():
-    """Connect to Supabase PostgreSQL using pooler or direct host."""
-    return psycopg2.connect(
-        host=DB_HOST,
-        port=DB_PORT,
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        sslmode="require",
-        connect_timeout=10,
-    )
+from auth_service import get_db_connection
 
 
 SQL_SCHEMA_SETUP = """
@@ -44,56 +20,132 @@ CREATE SCHEMA IF NOT EXISTS app_users;
 CREATE SCHEMA IF NOT EXISTS user_vault;
 
 -- ============================================================================
--- GLOBAL KNOWLEDGE REPOSITORY (Constitution & OKF Documents)
+-- GLOBAL KNOWLEDGE REPOSITORY (Multi-Document Legal Knowledge Base)
 -- ============================================================================
-CREATE TABLE IF NOT EXISTS knowledge.okf_documents (
+-- ============================================================================
+-- GLOBAL KNOWLEDGE REPOSITORY (Two-Tier Multi-Document Legal Knowledge Base)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS knowledge.documents (
+    id TEXT PRIMARY KEY,                       -- e.g. 'constitution', 'criminal_procedure'
+    title TEXT NOT NULL,                       -- Official statutory title
+    short_title TEXT,                          -- Human-readable short title
+    doc_category TEXT NOT NULL DEFAULT 'act',  -- 'constitution', 'code', 'act', 'regulation', 'precedent'
+    status TEXT NOT NULL DEFAULT 'active',     -- 'active', 'amended', 'repealed'
+    year_bs INTEGER,                           -- Calendar year in BS (e.g. 2074)
+    year_ad INTEGER,                           -- Calendar year in AD (e.g. 2017)
+    act_number TEXT,                           -- e.g. 'Act No. 36 of 2074'
+    jurisdiction TEXT NOT NULL DEFAULT 'Nepal',
+    language TEXT NOT NULL DEFAULT 'en',       -- 'en', 'ne'
+    total_units INTEGER DEFAULT 0,
+    total_chunks INTEGER DEFAULT 0,
+    tags TEXT[] DEFAULT '{}',
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS knowledge.document_chunks (
     id BIGSERIAL PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES knowledge.documents(id) ON DELETE CASCADE,
     file_path TEXT NOT NULL,
     chunk_index INTEGER NOT NULL,
     doc_type TEXT NOT NULL,
+    structural_ref TEXT,                       -- 'Article 18', 'Section 58', 'Schedule 1'
+    unit_number INTEGER,                       -- Numeric article or section
+    parent_number INTEGER,                     -- Part or Chapter number
+    parent_title TEXT,                         -- Part or Chapter title
     title TEXT NOT NULL,
     description TEXT,
     content TEXT NOT NULL,
-    part_number INTEGER,
-    part_title TEXT,
-    article_number INTEGER,
     page INTEGER,
     clause_count INTEGER DEFAULT 0,
     sub_clause_count INTEGER DEFAULT 0,
     proviso_count INTEGER DEFAULT 0,
-    tags TEXT[],
+    tags TEXT[] DEFAULT '{}',
     metadata JSONB DEFAULT '{}'::jsonb,
-    embedding VECTOR(384),
+    embedding VECTOR(1536),                    -- OpenAI text-embedding-3-small (1536 dims)
+    fts_tokens TSVECTOR,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_okf_doc_type ON knowledge.okf_documents(doc_type);
-CREATE INDEX IF NOT EXISTS idx_okf_part ON knowledge.okf_documents(part_number);
-CREATE INDEX IF NOT EXISTS idx_okf_article ON knowledge.okf_documents(article_number);
-CREATE INDEX IF NOT EXISTS idx_okf_page ON knowledge.okf_documents(page);
+ALTER TABLE knowledge.document_chunks ADD COLUMN IF NOT EXISTS fts_tokens TSVECTOR;
 
--- Hybrid search for global OKF documents
-CREATE OR REPLACE FUNCTION knowledge.match_okf_documents(
-    query_embedding VECTOR(384),
-    match_threshold FLOAT DEFAULT 0.3,
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON knowledge.document_chunks(document_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_structural_ref ON knowledge.document_chunks(structural_ref);
+CREATE INDEX IF NOT EXISTS idx_chunks_unit_num ON knowledge.document_chunks(unit_number);
+CREATE INDEX IF NOT EXISTS idx_chunks_parent_num ON knowledge.document_chunks(parent_number);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_type ON knowledge.document_chunks(doc_type);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_and_type ON knowledge.document_chunks(document_id, doc_type);
+CREATE INDEX IF NOT EXISTS idx_chunks_fts ON knowledge.document_chunks USING GIN(fts_tokens);
+
+CREATE OR REPLACE FUNCTION knowledge.update_document_chunks_fts()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.fts_tokens :=
+        setweight(to_tsvector('english', COALESCE(NEW.structural_ref, '') || ' ' || COALESCE(NEW.title, '')), 'A') ||
+        setweight(to_tsvector('english', COALESCE(NEW.parent_title, '') || ' ' || COALESCE(array_to_string(NEW.tags, ' '), '')), 'B') ||
+        setweight(to_tsvector('english', COALESCE(NEW.description, '') || ' ' || COALESCE(NEW.content, '')), 'C');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_update_document_chunks_fts ON knowledge.document_chunks;
+CREATE TRIGGER trg_update_document_chunks_fts
+BEFORE INSERT OR UPDATE ON knowledge.document_chunks
+FOR EACH ROW
+EXECUTE FUNCTION knowledge.update_document_chunks_fts();
+
+CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw ON knowledge.document_chunks
+USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+
+-- ----------------------------------------------------------------------------
+-- STATUTORY CITATION GRAPH EDGES (Inter-provision cross-references)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS knowledge.citation_edges (
+    id BIGSERIAL PRIMARY KEY,
+    source_document_id TEXT NOT NULL REFERENCES knowledge.documents(id) ON DELETE CASCADE,
+    source_unit_number INTEGER NOT NULL,
+    target_document_id TEXT NOT NULL REFERENCES knowledge.documents(id) ON DELETE CASCADE,
+    target_unit_number INTEGER NOT NULL,
+    relation_type TEXT NOT NULL DEFAULT 'refers_to',
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(source_document_id, source_unit_number, target_document_id, target_unit_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_citation_source 
+ON knowledge.citation_edges(source_document_id, source_unit_number);
+
+CREATE INDEX IF NOT EXISTS idx_citation_target 
+ON knowledge.citation_edges(target_document_id, target_unit_number);
+
+-- Unified Multi-Document Retrieval RPC
+CREATE OR REPLACE FUNCTION knowledge.match_documents(
+    query_embedding VECTOR(1536),
+    match_threshold FLOAT DEFAULT 0.25,
     match_count INT DEFAULT 10,
-    filter_part_number INT DEFAULT NULL,
-    filter_doc_type TEXT DEFAULT NULL
+    filter_document_id TEXT DEFAULT NULL,
+    filter_doc_category TEXT DEFAULT NULL,
+    filter_doc_type TEXT DEFAULT NULL,
+    filter_unit_number INT DEFAULT NULL
 )
 RETURNS TABLE (
     id BIGINT,
-    file_path TEXT,
-    chunk_index INTEGER,
+    document_id TEXT,
+    document_title TEXT,
+    doc_category TEXT,
+    structural_ref TEXT,
+    unit_number INTEGER,
+    parent_number INTEGER,
+    parent_title TEXT,
     doc_type TEXT,
     title TEXT,
     content TEXT,
-    part_number INTEGER,
-    article_number INTEGER,
+    file_path TEXT,
     page INTEGER,
-    clause_count INTEGER,
-    sub_clause_count INTEGER,
-    proviso_count INTEGER,
     tags TEXT[],
+    metadata JSONB,
     similarity FLOAT
 )
 LANGUAGE plpgsql
@@ -101,26 +153,31 @@ AS $$
 BEGIN
     RETURN QUERY
     SELECT
-        d.id,
-        d.file_path,
-        d.chunk_index,
-        d.doc_type,
-        d.title,
-        d.content,
-        d.part_number,
-        d.article_number,
-        d.page,
-        d.clause_count,
-        d.sub_clause_count,
-        d.proviso_count,
-        d.tags,
-        (1 - (d.embedding <=> query_embedding))::FLOAT AS similarity
-    FROM knowledge.okf_documents d
+        c.id,
+        c.document_id,
+        d.title AS document_title,
+        d.doc_category,
+        c.structural_ref,
+        c.unit_number,
+        c.parent_number,
+        c.parent_title,
+        c.doc_type,
+        c.title,
+        c.content,
+        c.file_path,
+        c.page,
+        c.tags,
+        c.metadata,
+        (1 - (c.embedding <=> query_embedding))::FLOAT AS similarity
+    FROM knowledge.document_chunks c
+    JOIN knowledge.documents d ON c.document_id = d.id
     WHERE
-        (1 - (d.embedding <=> query_embedding)) > match_threshold
-        AND (filter_part_number IS NULL OR d.part_number = filter_part_number)
-        AND (filter_doc_type IS NULL OR d.doc_type = filter_doc_type)
-    ORDER BY d.embedding <=> query_embedding
+        (1 - (c.embedding <=> query_embedding)) > match_threshold
+        AND (filter_document_id IS NULL OR c.document_id = filter_document_id)
+        AND (filter_doc_category IS NULL OR d.doc_category = filter_doc_category)
+        AND (filter_doc_type IS NULL OR c.doc_type = filter_doc_type)
+        AND (filter_unit_number IS NULL OR c.unit_number = filter_unit_number)
+    ORDER BY c.embedding <=> query_embedding
     LIMIT match_count;
 END;
 $$;
@@ -194,19 +251,57 @@ CREATE TABLE IF NOT EXISTS user_vault.user_document_chunks (
     page_number INTEGER,
     content TEXT NOT NULL,
     metadata JSONB DEFAULT '{}'::jsonb,
-    embedding VECTOR(384),
+    embedding VECTOR(1536),
+    fts_tokens TSVECTOR,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE user_vault.user_document_chunks ADD COLUMN IF NOT EXISTS fts_tokens TSVECTOR;
+
 CREATE INDEX IF NOT EXISTS idx_user_chunks_user_id ON user_vault.user_document_chunks(user_id);
 CREATE INDEX IF NOT EXISTS idx_user_chunks_doc_id ON user_vault.user_document_chunks(document_id);
+CREATE INDEX IF NOT EXISTS idx_user_chunks_fts ON user_vault.user_document_chunks USING GIN(fts_tokens);
+
+CREATE OR REPLACE FUNCTION user_vault.update_user_chunks_fts()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.fts_tokens :=
+        setweight(to_tsvector('english', COALESCE(NEW.metadata->>'structural_ref', '') || ' ' || COALESCE(NEW.metadata->>'title', '')), 'A') ||
+        setweight(to_tsvector('english', COALESCE(NEW.metadata->>'parent_title', '')), 'B') ||
+        setweight(to_tsvector('english', COALESCE(NEW.content, '')), 'C');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_update_user_chunks_fts ON user_vault.user_document_chunks;
+CREATE TRIGGER trg_update_user_chunks_fts
+BEFORE INSERT OR UPDATE ON user_vault.user_document_chunks
+FOR EACH ROW
+EXECUTE FUNCTION user_vault.update_user_chunks_fts();
+
+-- User-to-User Isolated Legal Citation Graph Table
+CREATE TABLE IF NOT EXISTS user_vault.user_citation_edges (
+    id BIGSERIAL PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES app_users.users(id) ON DELETE CASCADE,
+    document_id UUID NOT NULL REFERENCES user_vault.user_documents(id) ON DELETE CASCADE,
+    source_unit_number INTEGER NOT NULL,
+    target_document_id TEXT NOT NULL,
+    target_unit_number INTEGER,
+    relation_type VARCHAR(50) NOT NULL DEFAULT 'refers_to_section',
+    scope VARCHAR(50) NOT NULL DEFAULT 'INTRA_DOCUMENT',
+    metadata JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_citation_edges_user ON user_vault.user_citation_edges(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_citation_edges_lookup ON user_vault.user_citation_edges(user_id, document_id, source_unit_number);
 
 -- Isolated search function for a specific user and optionally a specific PDF
 CREATE OR REPLACE FUNCTION user_vault.match_user_document_chunks(
     p_user_id UUID,
-    p_query_embedding VECTOR(384),
+    p_query_embedding VECTOR(1536),
     p_document_id UUID DEFAULT NULL,
-    p_match_threshold FLOAT DEFAULT 0.3,
+    p_match_threshold FLOAT DEFAULT 0.25,
     p_match_count INT DEFAULT 10
 )
 RETURNS TABLE (
@@ -248,7 +343,7 @@ CREATE TABLE IF NOT EXISTS user_vault.chat_sessions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES app_users.users(id) ON DELETE CASCADE,
     title TEXT NOT NULL DEFAULT 'New Conversation',
-    chat_mode VARCHAR(50) DEFAULT 'constitution', -- 'constitution' OR 'pdf_chat'
+    chat_mode VARCHAR(50) DEFAULT 'constitution', -- 'constitution', 'criminal_procedure', 'all_laws', 'pdf_chat'
     document_id UUID REFERENCES user_vault.user_documents(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -284,7 +379,7 @@ def setup_all():
     try:
         cur.execute(SQL_SCHEMA_SETUP)
         print("\n[SUCCESS] Successfully initialized database schemas:")
-        print("  1. Schema 'knowledge'   -> okf_documents (Global Constitution Store)")
+        print("  1. Schema 'knowledge'   -> okf_documents (Multi-Document Legal Knowledge Base)")
         print("  2. Schema 'app_users'   -> users (Signup, Login, Profiles)")
         print("  3. Schema 'user_vault'  -> user_documents, user_document_chunks (Isolated User PDFs)")
         print("  4. Schema 'user_vault'  -> chat_sessions, chat_messages (User Chat History)")

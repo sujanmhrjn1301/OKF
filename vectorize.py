@@ -1,65 +1,86 @@
 """
-vectorize.py -- Load OKF bundle into Supabase (pgvector) for semantic retrieval
+vectorize.py -- Load OKF legal bundles into Supabase (Two-Tier pgvector + FTS store)
 
-Reads  :  okf_output/  (OKF Markdown files with YAML frontmatter)
-Writes :  Supabase table `okf_documents` with vector embeddings
+Architecture:
+  - knowledge.documents       : Document-level registry (Constitution, Criminal Procedure Code, Acts)
+  - knowledge.document_chunks : Chunk-level vectors (1536-dim via OpenRouter when available) + fts_tokens TSVECTOR
+  - Non-destructive schema setup via db_schema.SQL_SCHEMA_SETUP
 
 Usage:
-  python vectorize.py                                   # full ingest
-  python vectorize.py --query "right to education"      # search
-  python vectorize.py --query "citizenship" --part 2    # filtered search
-  python vectorize.py --setup-only                      # just create table
+  python vectorize.py --source constitution              # ingest constitution
+  python vectorize.py --source criminal_procedure        # ingest criminal procedure code
+  python vectorize.py --source all                       # ingest all OKF sources
+  python vectorize.py --query "right to education"       # cross-statute hybrid search
+  python vectorize.py --query "investigation" --source criminal_procedure  # filtered search
+  python vectorize.py --setup-only                       # only run non-destructive DB schema setup
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote_plus
+from typing import Any
 
+import psycopg2
+import psycopg2.extras
+import requests
 import yaml
+from dotenv import load_dotenv
 
-try:
-    from dotenv import load_dotenv
-except ImportError:
-    sys.exit("ERROR: python-dotenv required.  pip install python-dotenv")
-
-try:
-    import psycopg2
-    import psycopg2.extras
-except ImportError:
-    sys.exit("ERROR: psycopg2 required.  pip install psycopg2-binary")
-
-try:
-    from supabase import create_client, Client
-except ImportError:
-    sys.exit("ERROR: supabase required.  pip install supabase")
+sys.stdout.reconfigure(encoding="utf-8")
 
 # -- Configuration -----------------------------------------------------------
 load_dotenv(Path(__file__).with_name(".env"))
 
-hf_token = os.getenv("HF_TOKEN", "")
-if hf_token:
-    os.environ["HF_TOKEN"] = hf_token
-    os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
+OPENROUTER_URL = "https://openrouter.ai/api/v1/embeddings"
+MODEL_NAME = os.getenv("OPENROUTER_EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
+EMBEDDING_DIM = 1536
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
-DB_HOST = os.getenv("SUPABASE_DB_HOST", "")
-DB_PORT = os.getenv("SUPABASE_DB_PORT", "5432")
-DB_NAME = os.getenv("SUPABASE_DB_NAME", "postgres")
-DB_USER = os.getenv("SUPABASE_DB_USER", "postgres")
-DB_PASSWORD = os.getenv("SUPABASE_DB_PASSWORD", "")
+from db_schema import SQL_SCHEMA_SETUP, get_db_connection
 
-OKF_DIR = Path(__file__).with_name("okf_output")
-MODEL_NAME = "all-MiniLM-L6-v2"
-EMBEDDING_DIM = 384
-TABLE_NAME = "knowledge.okf_documents"
-BATCH_SIZE = 50
+BASE_DIR = Path(__file__).resolve().parent
+DOCS_TABLE = "knowledge.documents"
+CHUNKS_TABLE = "knowledge.document_chunks"
+BATCH_SIZE = 40
+
+# -- Source Registry ----------------------------------------------------------
+SOURCE_CONFIGS: dict[str, dict[str, Any]] = {
+    "constitution": {
+        "id": "constitution",
+        "title": "Constitution of Nepal, 2015",
+        "short_title": "Constitution",
+        "doc_category": "constitution",
+        "status": "active",
+        "year_bs": 2072,
+        "year_ad": 2015,
+        "act_number": "Constitution 2072",
+        "jurisdiction": "Nepal",
+        "language": "en",
+        "tags": ["constitutional_law", "fundamental_rights", "state_structure", "nepal"],
+        "dir": BASE_DIR / "data" / "okf" / "constitution",
+    },
+    "criminal_procedure": {
+        "id": "criminal_procedure",
+        "title": "The National Criminal Procedure (Code) Act, 2017",
+        "short_title": "National Criminal Procedure Code",
+        "doc_category": "code",
+        "status": "active",
+        "year_bs": 2074,
+        "year_ad": 2017,
+        "act_number": "Act No. 37 of 2074",
+        "jurisdiction": "Nepal",
+        "language": "en",
+        "tags": ["criminal_procedure", "investigation", "bail", "trial", "nepal_law"],
+        "dir": BASE_DIR / "data" / "okf" / "criminal_procedure",
+    },
+}
 
 
 # -- Data Model --------------------------------------------------------------
@@ -74,11 +95,12 @@ class OKFDocument:
     chunks: list[str]
 
 
-# -- Parsing ------------------------------------------------------------------
+# -- Parsing & Chunking -------------------------------------------------------
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 
 
-def parse_okf_file(filepath: Path) -> OKFDocument | None:
+def parse_okf_file(filepath: Path, okf_dir: Path | None = None) -> OKFDocument | None:
+    base = okf_dir or filepath.parent
     try:
         text = filepath.read_text(encoding="utf-8")
     except Exception as e:
@@ -97,7 +119,7 @@ def parse_okf_file(filepath: Path) -> OKFDocument | None:
     body = text[m.end():].strip()
 
     return OKFDocument(
-        file_path=str(filepath.relative_to(OKF_DIR)),
+        file_path=str(filepath.relative_to(base)),
         doc_type=meta.get("type", "unknown"),
         title=meta.get("title", filepath.stem),
         description=meta.get("description", ""),
@@ -108,13 +130,10 @@ def parse_okf_file(filepath: Path) -> OKFDocument | None:
 
 
 def chunk_document(doc: OKFDocument, max_chunk_size: int = 800) -> list[str]:
-    """Split a document into chunks for embedding.
-
-    Strategy: split by clause/section headings, include title for context.
-    """
+    """Split a document into logical chunks for embedding and FTS."""
     chunks: list[str] = []
     content = doc.content
-    prefix = f"{doc.title}\n{doc.description}\n"
+    prefix = f"{doc.title}\n{doc.description}\n".strip()
 
     sections = re.split(r"(?=^#{2,4}\s)", content, flags=re.MULTILINE)
 
@@ -126,360 +145,361 @@ def chunk_document(doc: OKFDocument, max_chunk_size: int = 800) -> list[str]:
 
         if len(current_chunk) + len(section) > max_chunk_size and current_chunk != prefix:
             chunks.append(current_chunk.strip())
-            current_chunk = prefix + section
+            current_chunk = f"{prefix}\n\n{section}" if prefix else section
         else:
             current_chunk += "\n\n" + section
 
-    if current_chunk.strip() and current_chunk.strip() != prefix.strip():
+    if current_chunk.strip() and current_chunk.strip() != prefix:
         chunks.append(current_chunk.strip())
 
     if not chunks:
-        chunks = [prefix + "\n\n" + content[:max_chunk_size]]
+        chunks = [f"{prefix}\n\n{content[:max_chunk_size]}".strip()]
 
     return chunks
 
 
-# -- Database Setup (direct psycopg2) ----------------------------------------
-def get_db_connection():
-    """Connect directly to the Supabase Postgres database."""
-    conn = psycopg2.connect(
-        host=DB_HOST,
-        port=int(DB_PORT),
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        sslmode="require",
-        connect_timeout=10,
-    )
-    conn.autocommit = True
-    return conn
-
-
+# -- Database Helpers ---------------------------------------------------------
 def setup_database() -> None:
-    """Create the table, indexes, and search function via direct SQL."""
-    print("[DB] Connecting to Supabase Postgres directly...")
+    """Non-destructively ensure schemas, tables, FTS triggers, GIN & HNSW indexes exist."""
+    print("[DB] Verifying/creating non-destructive schema in Supabase...")
     conn = get_db_connection()
+    conn.autocommit = True
     cur = conn.cursor()
-    print("[DB] Connected. Setting up schema...")
-
-    statements = [
-        # Enable pgvector
-        "CREATE EXTENSION IF NOT EXISTS vector;",
-
-        "CREATE SCHEMA IF NOT EXISTS knowledge;",
-        # Create table
-        f"""
-        CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
-            id BIGSERIAL PRIMARY KEY,
-            file_path TEXT NOT NULL,
-            chunk_index INTEGER NOT NULL,
-            doc_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT,
-            content TEXT NOT NULL,
-            part_number INTEGER,
-            part_title TEXT,
-            article_number INTEGER,
-            page INTEGER,
-            clause_count INTEGER DEFAULT 0,
-            sub_clause_count INTEGER DEFAULT 0,
-            proviso_count INTEGER DEFAULT 0,
-            tags TEXT[],
-            metadata JSONB,
-            embedding VECTOR({EMBEDDING_DIM}),
-            created_at TIMESTAMPTZ DEFAULT NOW()
-        );
-        """,
-
-        # Indexes for metadata filtering
-        f"CREATE INDEX IF NOT EXISTS idx_okf_doc_type ON {TABLE_NAME}(doc_type);",
-        f"CREATE INDEX IF NOT EXISTS idx_okf_part ON {TABLE_NAME}(part_number);",
-        f"CREATE INDEX IF NOT EXISTS idx_okf_article ON {TABLE_NAME}(article_number);",
-        f"CREATE INDEX IF NOT EXISTS idx_okf_page ON {TABLE_NAME}(page);",
-
-        # Search function: hybrid (cosine similarity + metadata filters)
-        f"""
-        CREATE OR REPLACE FUNCTION knowledge.match_okf_documents(
-            query_embedding VECTOR({EMBEDDING_DIM}),
-            match_threshold FLOAT DEFAULT 0.3,
-            match_count INT DEFAULT 10,
-            filter_part_number INT DEFAULT NULL,
-            filter_doc_type TEXT DEFAULT NULL
-        )
-        RETURNS TABLE (
-            id BIGINT,
-            file_path TEXT,
-            chunk_index INTEGER,
-            doc_type TEXT,
-            title TEXT,
-            content TEXT,
-            part_number INTEGER,
-            article_number INTEGER,
-            page INTEGER,
-            clause_count INTEGER,
-            sub_clause_count INTEGER,
-            proviso_count INTEGER,
-            tags TEXT[],
-            similarity FLOAT
-        )
-        LANGUAGE plpgsql
-        AS $$
-        BEGIN
-            RETURN QUERY
-            SELECT
-                d.id,
-                d.file_path,
-                d.chunk_index,
-                d.doc_type,
-                d.title,
-                d.content,
-                d.part_number,
-                d.article_number,
-                d.page,
-                d.clause_count,
-                d.sub_clause_count,
-                d.proviso_count,
-                d.tags,
-                (1 - (d.embedding <=> query_embedding))::FLOAT AS similarity
-            FROM {TABLE_NAME} d
-            WHERE
-                (1 - (d.embedding <=> query_embedding)) > match_threshold
-                AND (filter_part_number IS NULL OR d.part_number = filter_part_number)
-                AND (filter_doc_type IS NULL OR d.doc_type = filter_doc_type)
-            ORDER BY d.embedding <=> query_embedding
-            LIMIT match_count;
-        END;
-        $$;
-        """,
-    ]
-
-    for i, stmt in enumerate(statements, 1):
-        try:
-            cur.execute(stmt)
-            print(f"  [{i}/{len(statements)}] OK")
-        except Exception as e:
-            print(f"  [{i}/{len(statements)}] WARNING: {e}")
-
-    cur.close()
-    conn.close()
-    print("[DB] Schema setup complete.\n")
-
-
-# -- Embedding ----------------------------------------------------------------
-def load_model():
-    print(f"[MODEL] Loading {MODEL_NAME}...")
     try:
-        from sentence_transformers import SentenceTransformer
-    except ImportError:
-        sys.exit("ERROR: sentence-transformers required.  pip install sentence-transformers")
-    model = SentenceTransformer(MODEL_NAME)
-    print(f"[MODEL] Loaded. Dimension: {model.get_sentence_embedding_dimension()}")
-    return model
+        cur.execute(SQL_SCHEMA_SETUP)
+    finally:
+        cur.close()
+        conn.close()
+    print("[DB] Non-destructive schema, FTS triggers, and indexes ready.\n")
 
 
-def embed_chunks(model, chunks: list[str]) -> list[list[float]]:
-    embeddings = model.encode(chunks, show_progress_bar=False, normalize_embeddings=True)
-    return embeddings.tolist()
+# -- Embeddings via OpenRouter (with NULL Fallback for FTS-only mode) ---------
+def embed_chunks(texts: list[str], batch_size: int = BATCH_SIZE) -> list[list[float] | None]:
+    """Generate 1536-dim embeddings via OpenRouter; return [None]*len(texts) if unavailable."""
+    if not texts:
+        return []
+    api_key = os.getenv("OPENROUTER_API_KEY", OPENROUTER_API_KEY)
+    if not api_key:
+        print("[EMBED] OPENROUTER_API_KEY missing; falling back to NULL embeddings (FTS active).")
+        return [None] * len(texts)
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    all_embeddings: list[list[float] | None] = []
+    total = len(texts)
+    print(f"[EMBED] Embedding {total} chunks via OpenRouter ({MODEL_NAME})...")
+
+    for i in range(0, total, batch_size):
+        batch = texts[i : i + batch_size]
+        payload = {
+            "model": os.getenv("OPENROUTER_EMBEDDING_MODEL", MODEL_NAME),
+            "input": batch,
+            "dimensions": EMBEDDING_DIM,
+        }
+
+        batch_done = False
+        for attempt in range(3):
+            try:
+                resp = requests.post(OPENROUTER_URL, json=payload, headers=headers, timeout=60)
+                if resp.status_code == 200:
+                    data = resp.json()["data"]
+                    data_sorted = sorted(data, key=lambda x: x["index"])
+                    all_embeddings.extend([item["embedding"] for item in data_sorted])
+                    done = min(i + batch_size, total)
+                    print(f"  [{done}/{total}] chunks embedded...")
+                    batch_done = True
+                    break
+                elif resp.status_code in (401, 402, 403):
+                    print(f"  [EMBED] OpenRouter unavailable (HTTP {resp.status_code}); using NULL embeddings (FTS active).")
+                    return [None] * total
+                elif resp.status_code == 429:
+                    print(f"  Rate limited, waiting 3s (attempt {attempt+1})...")
+                    time.sleep(3)
+                else:
+                    if attempt == 2:
+                        print(f"  [EMBED] OpenRouter error {resp.status_code}; falling back to NULL embeddings.")
+                        return [None] * total
+                    time.sleep(2)
+            except Exception as e:
+                if attempt == 2:
+                    print(f"  [EMBED] OpenRouter request failed ({e}); falling back to NULL embeddings.")
+                    return [None] * total
+                time.sleep(2)
+
+        if not batch_done:
+            return [None] * total
+
+    return all_embeddings
 
 
-# -- Ingest Pipeline ----------------------------------------------------------
-def collect_okf_files(okf_dir: Path) -> list[Path]:
-    return sorted(okf_dir.rglob("*.md"))
+# -- Ingestion Pipeline -------------------------------------------------------
+def extract_hierarchy_info(doc: OKFDocument, meta: dict, source_id: str) -> tuple[str, int | None, int | None, str]:
+    """Extract (structural_ref, unit_number, parent_number, parent_title) cleanly."""
+    if source_id == "constitution":
+        art_num = meta.get("article_number")
+        part_num = meta.get("part_number")
+        part_title = meta.get("part_title", "")
+        if art_num:
+            structural_ref = f"Article {art_num}"
+            unit_number = int(art_num)
+        else:
+            structural_ref = doc.title
+            unit_number = None
+        parent_number = int(part_num) if part_num is not None else None
+        return structural_ref, unit_number, parent_number, part_title
+
+    sec_num = meta.get("section") or meta.get("section_number")
+    chap_num = meta.get("chapter_number")
+    chap_title = meta.get("chapter_title", "")
+    if sec_num:
+        structural_ref = f"Section {sec_num}"
+        unit_number = int(sec_num)
+    else:
+        structural_ref = doc.title
+        unit_number = None
+    parent_number = int(chap_num) if chap_num is not None else None
+    return structural_ref, unit_number, parent_number, chap_title
 
 
-def ingest(model) -> None:
-    """Full pipeline: parse -> chunk -> embed -> insert via psycopg2."""
+def ingest(source: str) -> None:
+    """Full pipeline: parse OKF -> embed (if OpenRouter available) -> upsert into Supabase."""
+    if source not in SOURCE_CONFIGS:
+        sys.exit(f"ERROR: Unknown source '{source}'. Available: {list(SOURCE_CONFIGS.keys())}")
 
-    files = collect_okf_files(OKF_DIR)
-    print(f"\n[INGEST] Found {len(files)} OKF files")
+    config = SOURCE_CONFIGS[source]
+    okf_dir = config["dir"]
+    doc_id = config["id"]
+    title = config["title"]
 
-    # Parse
+    print("\n" + "=" * 65)
+    print(f"[INGEST] Source: {doc_id} -> {title}")
+    print(f"[INGEST] Directory: {okf_dir}")
+    print("=" * 65)
+
+    files = sorted(okf_dir.rglob("*.md"))
+    print(f"[INGEST] Found {len(files)} OKF Markdown files")
+
     docs: list[OKFDocument] = []
     for f in files:
-        doc = parse_okf_file(f)
+        doc = parse_okf_file(f, okf_dir)
         if doc:
             doc.chunks = chunk_document(doc)
             docs.append(doc)
+
     print(f"[INGEST] Parsed {len(docs)} documents")
-
     total_chunks = sum(len(d.chunks) for d in docs)
-    print(f"[INGEST] Total chunks to embed: {total_chunks}")
+    print(f"[INGEST] Total chunks to process: {total_chunks}")
 
-    # Collect all chunks across all documents
     all_chunks_info = []
     chunk_texts = []
     for doc in docs:
         meta = doc.metadata
+        ref, unit_no, parent_no, parent_title = extract_hierarchy_info(doc, meta, doc_id)
         for chunk_idx, chunk_text in enumerate(doc.chunks):
             chunk_texts.append(chunk_text)
-            all_chunks_info.append((doc, chunk_idx, chunk_text, meta))
+            all_chunks_info.append({
+                "doc": doc,
+                "chunk_idx": chunk_idx,
+                "chunk_text": chunk_text,
+                "meta": meta,
+                "ref": ref,
+                "unit_no": unit_no,
+                "parent_no": parent_no,
+                "parent_title": parent_title,
+            })
 
-    print(f"[INGEST] Encoding {len(chunk_texts)} chunks with {MODEL_NAME}...")
-    embeddings = model.encode(chunk_texts, batch_size=64, show_progress_bar=True, normalize_embeddings=True)
+    embeddings = embed_chunks(chunk_texts)
 
-    # Connect
-    print("[INGEST] Connecting to database...")
+    print("\n[DB] Connecting to Supabase...")
     conn = get_db_connection()
+    conn.autocommit = True
     cur = conn.cursor()
 
-    # Clear existing data
-    print("[INGEST] Clearing existing data...")
-    cur.execute(f"DELETE FROM {TABLE_NAME};")
+    try:
+        print(f"[DB] Cleaning previous data for '{doc_id}'...")
+        cur.execute("DELETE FROM knowledge.documents WHERE id = %s;", (doc_id,))
 
-    # Prepare batch rows
-    print("[INGEST] Inserting into database in batches...")
-    insert_sql = f"""
-        INSERT INTO {TABLE_NAME}
-            (file_path, chunk_index, doc_type, title, description,
-             content, part_number, part_title, article_number, page,
-             clause_count, sub_clause_count, proviso_count, tags,
-             metadata, embedding)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-    """
-
-    rows = []
-    for (doc, chunk_idx, chunk_text, meta), emb in zip(all_chunks_info, embeddings):
-        rows.append((
-            doc.file_path,
-            chunk_idx,
-            doc.doc_type,
-            doc.title,
-            doc.description or "",
-            chunk_text,
-            meta.get("part_number"),
-            meta.get("part_title", ""),
-            meta.get("article_number"),
-            meta.get("page"),
-            meta.get("clause_count", 0),
-            meta.get("sub_clause_count", 0),
-            meta.get("proviso_count", 0),
-            meta.get("tags", []),
-            json.dumps(meta, default=str),
-            str(emb.tolist() if hasattr(emb, "tolist") else emb),
+        print(f"[DB] Registering document in {DOCS_TABLE}...")
+        insert_doc_sql = f"""
+            INSERT INTO {DOCS_TABLE} (
+                id, title, short_title, doc_category, status,
+                year_bs, year_ad, act_number, jurisdiction, language,
+                total_units, total_chunks, tags, metadata
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+        """
+        cur.execute(insert_doc_sql, (
+            config["id"],
+            config["title"],
+            config["short_title"],
+            config["doc_category"],
+            config["status"],
+            config["year_bs"],
+            config["year_ad"],
+            config["act_number"],
+            config["jurisdiction"],
+            config["language"],
+            len(docs),
+            total_chunks,
+            config["tags"],
+            json.dumps(config, default=str),
         ))
 
-    psycopg2.extras.execute_batch(cur, insert_sql, rows, page_size=100)
-    rows_inserted = len(rows)
+        print(f"[DB] Inserting {len(all_chunks_info)} chunks into {CHUNKS_TABLE} (trigger populates fts_tokens)...")
+        insert_chunk_sql = f"""
+            INSERT INTO {CHUNKS_TABLE} (
+                document_id, file_path, chunk_index, doc_type,
+                structural_ref, unit_number, parent_number, parent_title,
+                title, description, content, page,
+                clause_count, sub_clause_count, proviso_count, tags,
+                metadata, embedding
+            ) VALUES (
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s
+            );
+        """
 
-    # Create vector index (HNSW for best similarity search performance)
-    print("[INGEST] Creating vector index...")
-    try:
-        cur.execute("DROP INDEX IF EXISTS idx_okf_documents_embedding;")
-        cur.execute(
-            f"""
-            CREATE INDEX idx_okf_documents_embedding ON {TABLE_NAME}
-            USING hnsw (embedding vector_cosine_ops);
-            """
-        )
-        print("  HNSW vector index created.")
-    except Exception as e:
-        print(f"  Note on vector index: {e}")
+        rows = []
+        for item, emb in zip(all_chunks_info, embeddings):
+            d = item["doc"]
+            m = item["meta"]
+            rows.append((
+                doc_id,
+                d.file_path,
+                item["chunk_idx"],
+                d.doc_type,
+                item["ref"],
+                item["unit_no"],
+                item["parent_no"],
+                item["parent_title"],
+                d.title,
+                d.description or "",
+                item["chunk_text"],
+                m.get("page"),
+                m.get("clause_count", 0),
+                m.get("sub_clause_count", 0) or m.get("sub_sections_count", 0),
+                m.get("proviso_count", 0),
+                m.get("tags", []),
+                json.dumps(m, default=str),
+                str(emb) if emb is not None else None,
+            ))
 
-    cur.close()
-    conn.close()
-
-    print(f"\n[INGEST] Done! Inserted {rows_inserted} chunks into '{TABLE_NAME}'")
+        psycopg2.extras.execute_batch(cur, insert_chunk_sql, rows, page_size=100)
+        print(f"[INGEST] Successfully ingested '{doc_id}' ({len(rows)} chunks stored).")
+    finally:
+        cur.close()
+        conn.close()
 
 
 # -- Search -------------------------------------------------------------------
 def search(
-    model,
     query: str,
     top_k: int = 5,
-    part_number: int | None = None,
+    source: str | None = None,
+    category: str | None = None,
+    unit_number: int | None = None,
 ) -> None:
-    """Semantic search over the OKF vector store."""
+    """Hybrid search (Dense + FTS) over the Two-Tier legal store."""
     print(f'\nSearching: "{query}"')
-    if part_number:
-        print(f"  Filtering by Part {part_number}")
-    print("-" * 60)
+    if source:
+        print(f"  Filtering by document: {source}")
+    if category:
+        print(f"  Filtering by category: {category}")
+    if unit_number:
+        print(f"  Filtering by unit/section #: {unit_number}")
+    print("-" * 65)
 
-    # Embed query
-    query_embedding = model.encode([query], normalize_embeddings=True).tolist()[0]
+    query_emb = embed_chunks([query])[0]
 
-    # Search via direct SQL (more reliable than RPC for complex types)
     conn = get_db_connection()
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
-    sql = f"""
-        SELECT
-            id, file_path, chunk_index, doc_type, title, content,
-            part_number, article_number, page,
-            clause_count, sub_clause_count, proviso_count, tags,
-            (1 - (embedding <=> %s::vector)) AS similarity
-        FROM {TABLE_NAME}
-        WHERE (1 - (embedding <=> %s::vector)) > 0.3
-    """
-    params: list = [str(query_embedding), str(query_embedding)]
-
-    if part_number is not None:
-        sql += " AND part_number = %s"
-        params.append(part_number)
-
-    sql += f" ORDER BY embedding <=> %s::vector LIMIT %s"
-    params.extend([str(query_embedding), top_k])
-
-    cur.execute(sql, params)
-    rows = cur.fetchall()
-
-    cur.close()
-    conn.close()
+    try:
+        cur.execute(
+            """
+            SELECT * FROM knowledge.hybrid_search_documents(
+                query_text := %s,
+                query_embedding := %s::vector,
+                match_count := %s,
+                filter_document_id := %s,
+                filter_doc_category := %s,
+                filter_unit_number := %s
+            );
+            """,
+            (query, str(query_emb) if query_emb is not None else None, top_k, source, category, unit_number),
+        )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
 
     if not rows:
-        print("No results found.")
+        print("No matching results found.")
         return
 
-    for i, row in enumerate(rows, 1):
-        sim = row["similarity"]
-        title = row["title"]
-        page = row["page"]
-        doc_type = row["doc_type"]
-        art_num = row["article_number"]
-        clause_count = row["clause_count"]
-        content_preview = row["content"][:250].replace("\n", " ")
+    for i, r in enumerate(rows, 1):
+        sim = r.get("similarity", 0.0)
+        fts = r.get("fts_rank", 0.0)
+        rrf = r.get("rrf_score", 0.0)
+        doc_title = r["document_title"]
+        s_ref = r["structural_ref"] or r["title"]
+        content_preview = r["content"][:220].replace("\n", " ")
 
-        print(f"\n  [{i}] {title}")
-        print(f"      Similarity: {sim:.4f} | Type: {doc_type} | Page: {page}")
-        if art_num:
-            print(f"      Article: {art_num} | Clauses: {clause_count}")
-        print(f"      Preview: {content_preview}...")
+        print(f"\n  [{i}] {s_ref} | {doc_title}")
+        print(f"      RRF: {rrf:.4f} | Sim: {sim:.4f} | FTS: {fts:.4f} | Category: {r['doc_category']} | Page: {r['page']}")
+        if r["parent_title"]:
+            print(f"      Chapter/Part: {r['parent_title']} (No. {r['parent_number']})")
+        print(f"      Snippet: {content_preview}...")
 
     print()
 
 
-# -- Main ---------------------------------------------------------------------
+# -- CLI ----------------------------------------------------------------------
 def main() -> None:
-    import argparse
+    available_sources = list(SOURCE_CONFIGS.keys())
 
-    parser = argparse.ArgumentParser(description="OKF -> Supabase Vector Store")
-    parser.add_argument("--query", "-q", type=str, help="Search query (skip ingest)")
+    parser = argparse.ArgumentParser(description="OKF -> Supabase Two-Tier Vector + FTS Store")
+    parser.add_argument(
+        "--source", "-s", type=str, default=None,
+        help=f"Source to ingest or filter. Options: {available_sources + ['all']}.",
+    )
+    parser.add_argument("--query", "-q", type=str, help="Search query")
     parser.add_argument("--top-k", "-k", type=int, default=5, help="Number of results")
-    parser.add_argument("--part", "-p", type=int, help="Filter by part number")
-    parser.add_argument("--setup-only", action="store_true", help="Only create DB schema")
+    parser.add_argument("--unit", "-u", type=int, help="Filter by section/article number")
+    parser.add_argument("--category", "-c", type=str, help="Filter by category (constitution, code, act)")
+    parser.add_argument("--setup-only", action="store_true", help="Only setup database schema")
     args = parser.parse_args()
 
-    print("=" * 60)
-    print("  OKF -> Supabase pgvector")
-    print("=" * 60)
+    print("=" * 65)
+    print("  OKF Knowledge Store (Two-Tier pgvector + FTS)")
+    print("=" * 65)
+
+    if args.setup_only:
+        setup_database()
+        return
 
     if args.query:
-        model = load_model()
-        search(model, args.query, top_k=args.top_k, part_number=args.part)
-    elif args.setup_only:
-        setup_database()
-    else:
-        # Full pipeline: setup -> ingest -> demo search
-        setup_database()
-        model = load_model()
-        ingest(model)
+        search(args.query, top_k=args.top_k, source=args.source, category=args.category, unit_number=args.unit)
+        return
 
-        # Demo searches
-        print("\n" + "=" * 60)
-        print("  Demo Searches")
-        print("=" * 60)
-        search(model, "right to education", top_k=3)
-        search(model, "citizenship by descent", top_k=3)
-        search(model, "freedom of speech", top_k=3)
+    if not args.source:
+        sys.exit("ERROR: --source required for ingest. Use: --source constitution, --source criminal_procedure, or --source all")
+
+    if args.source == "all":
+        for src_key in available_sources:
+            ingest(src_key)
+    else:
+        ingest(args.source)
+
+    print("\n" + "=" * 65)
+    print("  Cross-Statute Test Search: 'arrest without warrant'")
+    print("=" * 65)
+    search("arrest without warrant", top_k=3)
 
 
 if __name__ == "__main__":
