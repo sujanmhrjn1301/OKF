@@ -46,8 +46,9 @@ import auth_service
 load_dotenv(Path(__file__).with_name(".env"))
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct")
-EMBEDDING_MODEL = "openai/text-embedding-3-small"
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+EMBEDDING_MODEL = os.getenv("OPENROUTER_EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b:free")
+EMBEDDING_DIMENSIONS = 1536
 
 # Global model caches
 _RERANK_MODEL = None
@@ -72,6 +73,7 @@ def get_query_embedding(text: str) -> list[float]:
     payload = {
         "model": EMBEDDING_MODEL,
         "input": text,
+        "dimensions": EMBEDDING_DIMENSIONS,
     }
     resp = requests.post(url, headers=headers, json=payload, timeout=20)
     if resp.status_code == 200:
