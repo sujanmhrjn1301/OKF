@@ -60,10 +60,10 @@ CRIMINAL_PROC_DIR = BASE_DIR / "data" / "okf" / "criminal_procedure"
 ARTICLE_GRAPH_PATH = CONSTITUTION_DIR / "article_graph.json"
 
 
-def get_query_embedding(text: str) -> list[float]:
-    """Generate 1536-dim embedding for query via OpenRouter API."""
+def get_query_embedding(text: str) -> list[float] | None:
+    """Generate 1536-dim embedding for query via OpenRouter API; return None if unavailable."""
     if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY is missing in .env file.")
+        return None
 
     url = "https://openrouter.ai/api/v1/embeddings"
     headers = {
@@ -75,10 +75,13 @@ def get_query_embedding(text: str) -> list[float]:
         "input": text,
         "dimensions": EMBEDDING_DIMENSIONS,
     }
-    resp = requests.post(url, headers=headers, json=payload, timeout=20)
-    if resp.status_code == 200:
-        return resp.json()["data"][0]["embedding"]
-    raise RuntimeError(f"Embedding failed ({resp.status_code}): {resp.text}")
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=20)
+        if resp.status_code == 200:
+            return resp.json()["data"][0]["embedding"]
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        pass
+    return None
 
 
 def get_rerank_model():
@@ -257,12 +260,15 @@ def classify_query_intent(
         payload = {
             "model": OPENROUTER_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 120,
+            "max_tokens": 180,
             "temperature": 0.0,
+            "reasoning": {"effort": "none"},
         }
-        resp = requests.post(url, headers=headers, json=payload, timeout=8)
+        resp = requests.post(url, headers=headers, json=payload, timeout=10)
         if resp.status_code == 200:
-            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            choices = resp.json().get("choices") or []
+            msg = choices[0].get("message") if choices else None
+            raw = ((msg or {}).get("content") or "").strip()
             json_match = re.search(r'\{.*\}', raw, re.DOTALL)
             if json_match:
                 result = json.loads(json_match.group())
@@ -270,7 +276,7 @@ def classify_query_intent(
                 if intent_val not in INTENT_CATEGORIES or (intent_val == "FOLLOW_UP" and not has_active_context):
                     result["intent"] = "MIXED"
                 return result
-    except (json.JSONDecodeError, KeyError, TypeError, requests.RequestException):
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError, requests.RequestException):
         pass
 
     return default_result
@@ -306,18 +312,21 @@ def decompose_query(query: str, intent: dict[str, Any]) -> list[str]:
         payload = {
             "model": OPENROUTER_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 200,
+            "max_tokens": 250,
             "temperature": 0.0,
+            "reasoning": {"effort": "none"},
         }
-        resp = requests.post(url, headers=headers, json=payload, timeout=8)
+        resp = requests.post(url, headers=headers, json=payload, timeout=10)
         if resp.status_code == 200:
-            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            choices = resp.json().get("choices") or []
+            msg = choices[0].get("message") if choices else None
+            raw = ((msg or {}).get("content") or "").strip()
             arr_match = re.search(r'\[.*\]', raw, re.DOTALL)
             if arr_match:
                 sub_queries = json.loads(arr_match.group())
                 if isinstance(sub_queries, list) and len(sub_queries) >= 2:
                     return [query] + [str(sq) for sq in sub_queries[:3]]
-    except (json.JSONDecodeError, KeyError, TypeError, requests.RequestException):
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError, requests.RequestException):
         pass
 
     return [query]
@@ -384,59 +393,25 @@ def retrieve_hybrid_candidates(
     top_k: int = 15,
     document_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve candidates combining 1536-dim dense cosine similarity and lexical token matching."""
+    """Retrieve candidates using PostgreSQL Hybrid Search (Dense pgvector when available + FTS + RRF)."""
     query_emb = get_query_embedding(query)
+    filter_doc = document_id if (document_id and document_id != "all_laws") else None
 
     conn = auth_service.get_db_connection()
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
-    # Extract target number if query specifically references Section/Article X
-    tokens = re.findall(r"(?:Section|Article|Sec\.|Art\.)?\s*(\d+)", query, re.IGNORECASE)
-    sec_num = int(tokens[0]) if tokens and tokens[0].isdigit() else None
-
-    sql = """
-        SELECT
-            c.id,
-            c.document_id,
-            d.title AS document_title,
-            d.doc_category,
-            c.structural_ref,
-            c.unit_number,
-            c.parent_number,
-            c.parent_title,
-            c.doc_type,
-            c.title,
-            c.content,
-            c.file_path,
-            c.page,
-            c.clause_count,
-            c.sub_clause_count,
-            c.proviso_count,
-            c.tags,
-            (1 - (c.embedding <=> %s::vector))::FLOAT AS similarity,
-            (
-                (1 - (c.embedding <=> %s::vector)) +
-                CASE 
-                    WHEN %s::INT IS NOT NULL AND c.unit_number = %s::INT THEN 0.35
-                    ELSE 0.0
-                END
-            )::FLOAT AS rrf_score
-        FROM knowledge.document_chunks c
-        JOIN knowledge.documents d ON c.document_id = d.id
-        WHERE (1 - (c.embedding <=> %s::vector)) > 0.18
-           OR (%s::INT IS NOT NULL AND c.unit_number = %s::INT)
-    """
-    params: list[Any] = [str(query_emb), str(query_emb), sec_num, sec_num, str(query_emb), sec_num, sec_num]
-
-    if document_id and document_id != "all_laws":
-        sql += " AND c.document_id = %s"
-        params.append(document_id)
-
-    sql += " ORDER BY rrf_score DESC LIMIT %s;"
-    params.append(top_k)
-
     try:
-        cur.execute(sql, params)
+        cur.execute(
+            """
+            SELECT * FROM knowledge.hybrid_search_documents(
+                query_text := %s,
+                query_embedding := %s::vector,
+                match_count := %s,
+                filter_document_id := %s
+            );
+            """,
+            (query, str(query_emb) if query_emb is not None else None, top_k, filter_doc),
+        )
         rows = cur.fetchall()
         results = [dict(r) for r in rows]
     except Exception as e:

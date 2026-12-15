@@ -2105,9 +2105,10 @@ async function syncAuthSession() {
   authSyncInFlight = true;
   try {
     const data = await json("/api/me");
-    if (data && data.authenticated && data.user) {
-      if (!state.user || state.user.id !== data.user.id) {
-        await enterApp(data.user, { broadcast: false });
+    const me = data?.user || (data?.id ? data : null);
+    if (me) {
+      if (!state.user || state.user.id !== me.id) {
+        await enterApp(me, { broadcast: false });
       }
     } else if (state.user) {
       showAuth("login", { broadcast: false });
@@ -2179,14 +2180,14 @@ $("login-form").onsubmit = async (e) => {
   btn.disabled = true;
   $("auth-alert").classList.add("hidden");
   try {
-    const user = await json("/api/auth/login", {
+    const data = await json("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({
         email: $("login-email").value.trim(),
         password: $("login-password").value
       })
     });
-    enterApp(user, { broadcast: true });
+    enterApp(data?.user || data, { broadcast: true });
   } catch (err) {
     authAlert(err.message);
   } finally {
@@ -2237,14 +2238,14 @@ $("otp-form").onsubmit = async (e) => {
   btn.disabled = true;
   $("auth-alert").classList.add("hidden");
   try {
-    const user = await json("/api/auth/verify", {
+    const data = await json("/api/auth/verify", {
       method: "POST",
       body: JSON.stringify({
         email: state.pendingSignupEmail,
         otp_code: $("otp-code").value.trim()
       })
     });
-    enterApp(user, { broadcast: true });
+    enterApp(data?.user || data, { broadcast: true });
   } catch (err) {
     authAlert(err.message);
   } finally {
@@ -2962,8 +2963,9 @@ $("pdf-file-input").onchange = async (e) => {
   renderNotebooks();
   try {
     const data = await json("/api/me");
-    if (data.authenticated && data.user) {
-      enterApp(data.user);
+    const me = data?.user || (data?.id ? data : null);
+    if (me) {
+      enterApp(me);
     } else {
       showAuth("login");
     }

@@ -216,8 +216,11 @@ CREATE TABLE IF NOT EXISTS app_users.email_otps (
     purpose VARCHAR(50) DEFAULT 'signup',
     expires_at TIMESTAMPTZ NOT NULL,
     is_used BOOLEAN DEFAULT FALSE,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE app_users.email_otps ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_email_otps_lookup ON app_users.email_otps(email, otp_code, is_used);
 CREATE INDEX IF NOT EXISTS idx_email_otps_email_time ON app_users.email_otps(email, created_at DESC);
