@@ -64,8 +64,11 @@ CREATE TABLE IF NOT EXISTS knowledge.document_chunks (
     tags TEXT[] DEFAULT '{}',
     metadata JSONB DEFAULT '{}'::jsonb,
     embedding VECTOR(1536),                    -- OpenAI text-embedding-3-small (1536 dims)
+    fts_tokens TSVECTOR,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+ALTER TABLE knowledge.document_chunks ADD COLUMN IF NOT EXISTS fts_tokens TSVECTOR;
 
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON knowledge.document_chunks(document_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_structural_ref ON knowledge.document_chunks(structural_ref);
@@ -73,6 +76,24 @@ CREATE INDEX IF NOT EXISTS idx_chunks_unit_num ON knowledge.document_chunks(unit
 CREATE INDEX IF NOT EXISTS idx_chunks_parent_num ON knowledge.document_chunks(parent_number);
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_type ON knowledge.document_chunks(doc_type);
 CREATE INDEX IF NOT EXISTS idx_chunks_doc_and_type ON knowledge.document_chunks(document_id, doc_type);
+CREATE INDEX IF NOT EXISTS idx_chunks_fts ON knowledge.document_chunks USING GIN(fts_tokens);
+
+CREATE OR REPLACE FUNCTION knowledge.update_document_chunks_fts()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.fts_tokens :=
+        setweight(to_tsvector('english', COALESCE(NEW.structural_ref, '') || ' ' || COALESCE(NEW.title, '')), 'A') ||
+        setweight(to_tsvector('english', COALESCE(NEW.parent_title, '') || ' ' || COALESCE(array_to_string(NEW.tags, ' '), '')), 'B') ||
+        setweight(to_tsvector('english', COALESCE(NEW.description, '') || ' ' || COALESCE(NEW.content, '')), 'C');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_update_document_chunks_fts ON knowledge.document_chunks;
+CREATE TRIGGER trg_update_document_chunks_fts
+BEFORE INSERT OR UPDATE ON knowledge.document_chunks
+FOR EACH ROW
+EXECUTE FUNCTION knowledge.update_document_chunks_fts();
 
 CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw ON knowledge.document_chunks
 USING hnsw (embedding vector_cosine_ops)
@@ -231,11 +252,32 @@ CREATE TABLE IF NOT EXISTS user_vault.user_document_chunks (
     content TEXT NOT NULL,
     metadata JSONB DEFAULT '{}'::jsonb,
     embedding VECTOR(1536),
+    fts_tokens TSVECTOR,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE user_vault.user_document_chunks ADD COLUMN IF NOT EXISTS fts_tokens TSVECTOR;
+
 CREATE INDEX IF NOT EXISTS idx_user_chunks_user_id ON user_vault.user_document_chunks(user_id);
 CREATE INDEX IF NOT EXISTS idx_user_chunks_doc_id ON user_vault.user_document_chunks(document_id);
+CREATE INDEX IF NOT EXISTS idx_user_chunks_fts ON user_vault.user_document_chunks USING GIN(fts_tokens);
+
+CREATE OR REPLACE FUNCTION user_vault.update_user_chunks_fts()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.fts_tokens :=
+        setweight(to_tsvector('english', COALESCE(NEW.metadata->>'structural_ref', '') || ' ' || COALESCE(NEW.metadata->>'title', '')), 'A') ||
+        setweight(to_tsvector('english', COALESCE(NEW.metadata->>'parent_title', '')), 'B') ||
+        setweight(to_tsvector('english', COALESCE(NEW.content, '')), 'C');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_update_user_chunks_fts ON user_vault.user_document_chunks;
+CREATE TRIGGER trg_update_user_chunks_fts
+BEFORE INSERT OR UPDATE ON user_vault.user_document_chunks
+FOR EACH ROW
+EXECUTE FUNCTION user_vault.update_user_chunks_fts();
 
 -- User-to-User Isolated Legal Citation Graph Table
 CREATE TABLE IF NOT EXISTS user_vault.user_citation_edges (

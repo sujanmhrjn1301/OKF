@@ -180,64 +180,109 @@ _GEMINI_SAFETY_SETTINGS = [
 ]
 
 
-def _call_judge_llm(prompt: str, *, model_override: str | None = None) -> str:
-    """Call OpenRouter API using OPENROUTER_API_KEY from backend/.env (or case-scrape/.env)."""
-    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-    if not openrouter_key:
-        raise RuntimeError(
-            "OPENROUTER_API_KEY is not set in backend/.env or case-scrape/.env."
-        )
-    model = (
-        model_override
-        or os.getenv("NKP_EVAL_MODEL")
-        or os.getenv("NKP_TRANSLATE_MODEL")
-        or os.getenv("OPENROUTER_MODEL")
-        or "nvidia/nemotron-3-ultra-550b-a55b:free"
-    ).strip()
-    resp = requests.post(
+DEFAULT_EVAL_MODELS = [
+    "openai/gpt-4o-mini",
+    "meta-llama/llama-3.3-70b-instruct:free",
+]
+
+
+def _post_openrouter(
+    openrouter_key: str,
+    model: str,
+    prompt: str,
+    *,
+    use_json_mode: bool = True,
+) -> requests.Response:
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 4096,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict Supreme Court of Nepal bilingual legal auditor. "
+                    "Evaluate an English legal translation against the original Nepali NKP judgment. "
+                    "Be brutally honest: flag ANY hallucinated statute, wrong section number, "
+                    "distorted holding, omitted legal principle (Siddhanta), awkward legal terminology, "
+                    "or victim/minor privacy leak. Keep reasoning brief and return ONLY valid JSON."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if use_json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    return requests.post(
         "https://openrouter.ai/api/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {openrouter_key}",
             "Content-Type": "application/json",
         },
-        json={
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 16384,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a strict Supreme Court of Nepal bilingual legal auditor. "
-                        "Evaluate an English legal translation against the original Nepali NKP judgment. "
-                        "Be brutally honest: flag ANY hallucinated statute, wrong section number, "
-                        "distorted holding, omitted legal principle (Siddhanta), awkward legal terminology, "
-                        "or victim/minor privacy leak. Keep reasoning brief and return ONLY valid JSON."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-        },
-        timeout=180,
+        json=payload,
+        timeout=90,
     )
-    if not resp.ok:
-        raise RuntimeError(f"OpenRouter Judge HTTP {resp.status_code}: {resp.text[:300]}")
-    data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"OpenRouter judge returned no choices: {data}")
-    content = (choices[0].get("message") or {}).get("content")
-    text = str(content or "").strip()
-    if not text:
-        raise RuntimeError(f"OpenRouter judge returned empty content (finish_reason={choices[0].get('finish_reason')})")
-    return text
+
+
+def _call_judge_llm(prompt: str, *, model_override: str | None = None) -> tuple[str, str]:
+    """Call OpenRouter API using OPENROUTER_API_KEY with automatic fallback across working models."""
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not openrouter_key:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not set in backend/.env or case-scrape/.env."
+        )
+
+    candidates: list[str] = []
+    for m in [model_override, os.getenv("NKP_EVAL_MODEL"), *DEFAULT_EVAL_MODELS]:
+        m_clean = (m or "").strip()
+        if m_clean and m_clean not in candidates:
+            candidates.append(m_clean)
+
+    errors: list[str] = []
+    for model in candidates:
+        for attempt in range(2):
+            try:
+                resp = _post_openrouter(openrouter_key, model, prompt, use_json_mode=True)
+                if resp.status_code == 400 and "response_format" in resp.text:
+                    resp = _post_openrouter(openrouter_key, model, prompt, use_json_mode=False)
+                if resp.status_code in (404, 401, 402, 403):
+                    errors.append(f"{model}: HTTP {resp.status_code}")
+                    break
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    errors.append(f"{model}: HTTP {resp.status_code}")
+                    continue
+                if not resp.ok:
+                    errors.append(f"{model}: HTTP {resp.status_code} {resp.text[:160]}")
+                    break
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    errors.append(f"{model}: no choices")
+                    continue
+                content = (choices[0].get("message") or {}).get("content")
+                text = str(content or "").strip()
+                if not text:
+                    errors.append(f"{model}: empty content (finish_reason={choices[0].get('finish_reason')})")
+                    continue
+                return text, model
+            except requests.RequestException as exc:
+                errors.append(f"{model}: {type(exc).__name__}")
+                continue
+
+    raise RuntimeError("All OpenRouter judge models failed: " + " | ".join(errors))
 
 
 def _extract_json(raw_text: str) -> dict[str, Any]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if match:
+            return json.loads(match.group(0))
+        raise
 
 
 def run_llm_judge(
@@ -313,8 +358,11 @@ Text:
 === TRANSLATED ENGLISH JSON ===
 {json.dumps(en_compact, ensure_ascii=False, indent=2)}
 """
-    raw_resp = _call_judge_llm(prompt, model_override=model_override)
-    return _extract_json(raw_resp)
+    raw_resp, used_model = _call_judge_llm(prompt, model_override=model_override)
+    parsed = _extract_json(raw_resp)
+    if isinstance(parsed, dict):
+        parsed["_judge_model"] = used_model
+    return parsed
 
 
 def evaluate_case(
@@ -381,12 +429,26 @@ def _discover_translated_ids() -> list[int]:
     return sorted(ids, reverse=True)
 
 
+def _discover_raw_only_ids() -> list[int]:
+    if not RAW_JSON_DIR.exists():
+        return []
+    en_ids = set(_discover_translated_ids())
+    raw_only: list[int] = []
+    for p in sorted(RAW_JSON_DIR.glob("nkp_*.json")):
+        m = re.match(r"nkp_(\d+)\.json$", p.name)
+        if m:
+            pid = int(m.group(1))
+            if pid not in en_ids:
+                raw_only.append(pid)
+    return sorted(raw_only, reverse=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Evaluate Legal English translation accuracy of scraped NKP judgments."
     )
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--all", action="store_true", help="Evaluate all translated files in output/english_json/")
+    target = parser.add_mutually_exclusive_group(required=False)
+    target.add_argument("--all", action="store_true", help="Evaluate all translated files in output/english_json/ (default)")
     target.add_argument("--ids", type=int, nargs="+", help="Specific NKP page IDs to evaluate")
     parser.add_argument(
         "--deterministic-only",
@@ -394,22 +456,50 @@ def main() -> int:
         help="Run fast deterministic checks only (zero LLM API calls)",
     )
     parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip cases that already have a completed evaluation report (re-runs det-only reports when LLM judge is enabled)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional max number of cases to evaluate in this run",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         default=None,
-        help="Optional judge model override (e.g. google/gemini-2.5-pro or gemini-2.5-pro)",
+        help="Optional OpenRouter judge model override (default: openai/gpt-4o-mini)",
     )
     args = parser.parse_args()
 
-    page_ids = _discover_translated_ids() if args.all else list(dict.fromkeys(args.ids))
+    page_ids = list(dict.fromkeys(args.ids)) if args.ids else _discover_translated_ids()
+    raw_only_ids = _discover_raw_only_ids()
     if not page_ids:
         print("No translated NKP files found in case-scrape/output/english_json/.")
+        if raw_only_ids:
+            print(f"Found {len(raw_only_ids)} raw Nepali case(s) not yet translated.")
         return 1
 
+    if args.limit is not None and args.limit > 0:
+        page_ids = page_ids[: args.limit]
+
     reports: list[dict[str, Any]] = []
-    print(f"Evaluating {len(page_ids)} translated case(s)...\n")
+    print(f"Evaluating {len(page_ids)} translated case(s) (untranslated raw-only in output/: {len(raw_only_ids)})...\n")
 
     for idx, pid in enumerate(page_ids, start=1):
+        existing_path = EVAL_DIR / f"nkp_{pid}_eval.json"
+        if args.skip_existing and existing_path.exists():
+            try:
+                existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                if args.deterministic_only or existing.get("overall_score_100") is not None:
+                    reports.append(existing)
+                    print(f"[{idx}/{len(page_ids)}] Skipped NKP ID {pid} (cached: {existing.get('final_verdict')} {existing.get('overall_score_100')}/100)")
+                    continue
+            except (json.JSONDecodeError, OSError):
+                pass
+
         print(f"[{idx}/{len(page_ids)}] Auditing NKP ID {pid}...")
         try:
             rep = evaluate_case(
@@ -438,6 +528,7 @@ def main() -> int:
     summary = {
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "total_evaluated": len(reports),
+        "untranslated_raw_only": len(raw_only_ids),
         "passed": sum(1 for r in reports if r["final_verdict"] == "PASS"),
         "review": sum(1 for r in reports if r["final_verdict"] == "REVIEW"),
         "failed": sum(1 for r in reports if r["final_verdict"] == "FAIL"),

@@ -92,3 +92,21 @@ python case-scrape/evaluate_translation.py --ids 10612 10616 --model google/gemi
 # Fast deterministic-only checks (zero LLM calls):
 python case-scrape/evaluate_translation.py --all --deterministic-only
 ```
+
+---
+
+## Download Most-Viewed Cases Across All 15 Legal Domains (`domain_downloader.py`)
+
+```powershell
+# 1. List all 15 Nepal legal domains:
+python case-scrape/domain_downloader.py --list-domains
+
+# 2. Preview top 7 most-viewed cases per domain (FREE — zero LLM calls):
+python case-scrape/domain_downloader.py --per-domain 7 --discover-only
+
+# 3. Download, translate (2-agent pipeline), and generate English + Nepali PDFs for specific domains:
+python case-scrape/domain_downloader.py --domains banking_finance_and_aml criminal_and_narcotics --per-domain 7 --pdf --raw-pdf
+
+# 4. Run all 15 domains (up to 7 most-viewed cases each):
+python case-scrape/domain_downloader.py --per-domain 7 --pdf --raw-pdf
+```

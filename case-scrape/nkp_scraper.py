@@ -142,6 +142,11 @@ def scrape_nkp_case(page_id: int) -> dict[str, Any] | None:
     date_match = re.search(r"([०-९0-9]{4}[/।.-][०-९0-9]{1,2}[/।.-][०-९0-9]{1,2})", raw_meta)
     decision_date_bs = _to_ascii_digits(date_match.group(1)).replace("।", "/") if date_match else ""
 
+    # Extract live NKP view count from post-meta (appears right after decision date)
+    meta_without_date = raw_meta[date_match.end():] if date_match else raw_meta
+    views_match = re.search(r"([०-९0-9]+)", meta_without_date)
+    view_count = int(_to_ascii_digits(views_match.group(1))) if views_match else 0
+
     # Extract Volume / Year / Month / Issue if present in the section text
     header_text = section.get_text("\n", strip=True)[:800]
     vol_match = re.search(r"भाग\s*[:ः]?\s*([०-९0-9]+)", header_text)
@@ -167,6 +172,7 @@ def scrape_nkp_case(page_id: int) -> dict[str, Any] | None:
         "year_bs": _to_ascii_digits(year_match.group(1)) if year_match else "",
         "issue_bs": _to_ascii_digits(issue_match.group(1)) if issue_match else "",
         "decision_date_bs": decision_date_bs,
+        "view_count": view_count,
         "paragraph_count": len(paragraphs),
         "paragraphs_ne": paragraphs,
         "full_text_ne": "\n\n".join(paragraphs),
@@ -325,6 +331,77 @@ def _enrich_case_schema(en_case: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
+_NEPALI_PHONE_RE = re.compile(r"\b(?:\+977[- ]?)?(?:9[78]\d{8}|01[- ]?\d{7})\b")
+_CITIZENSHIP_ID_RE = re.compile(
+    r"\b(citizenship\s*(?:certificate\s*)?(?:no\.?|number)\s*[:#]?\s*)[\d/.-]+",
+    re.I,
+)
+_VICTIM_LOC_RE = re.compile(
+    r"((?:victim|minor|complainant|deceased|she|her)[^.]{0,80}?\b(?:residing\s+in|resident\s+of|at\s+her\s+home\s+in|from)\s+)([^.,;\n]+?(?:Ward\s+No\.?\s*\d+|Municipality-\d+|VDC-\d+|Tole)[^.,;\n]*)",
+    re.I,
+)
+_SENSITIVE_SUBJECT_RE = re.compile(
+    r"\b(?:rape|sexual\s+abuse|sexual\s+assault|minor|juvenile|child\s+marriage|human\s+trafficking|domestic\s+violence|jabarjasti\s+karani)\b",
+    re.I,
+)
+_EDITORIAL_NOTICE_MARKERS = (
+    "हटाइएको",
+    "सम्पादन तथा प्रकाशन समिति",
+    "सम्पादन समिति",
+    "सम्पादक मण्डल",
+    "पुनरावलोकनको निस्सा प्रदान",
+    "पुनरावलोकनको अनुमती प्रदान",
+    "पुनरावलोकनको लागि निस्सा",
+    "विचाराधीन रहेकोले",
+    "विचाराधीन अवस्थामा रहेको",
+    "विचाराधिन अवस्थामा रहेको",
+    "Web Portal र छपाईको अंकमा नराख्ने",
+)
+
+
+def is_editorial_notice_only(case_data: dict[str, Any]) -> bool:
+    """Return True if an NKP page is only a short Editorial Committee review notice rather than a full judgment."""
+    text = str(case_data.get("full_text_ne") or "").strip()
+    if len(text) < 400:
+        return True
+    if len(text) < 2000 and any(marker in text for marker in _EDITORIAL_NOTICE_MARKERS):
+        return True
+    return False
+
+
+def _sanitize_english_string(text: str, *, is_sensitive: bool) -> str:
+    """Deterministically strip phone numbers, ID numbers, and (for sensitive cases) victim ward/village addresses."""
+    if not text:
+        return text
+    cleaned = _NEPALI_PHONE_RE.sub("[Phone Number Redacted]", text)
+    cleaned = _CITIZENSHIP_ID_RE.sub(r"\1[ID Number Redacted]", cleaned)
+    if is_sensitive:
+        cleaned = _VICTIM_LOC_RE.sub(r"\1[Location Redacted]", cleaned)
+    return cleaned
+
+
+def _sanitize_english_pii(en_case: dict[str, Any]) -> dict[str, Any]:
+    """Post-translation deterministic PII scrubber across all English fields before saving/rendering."""
+    title_subj = f"{en_case.get('case_title', '')} {en_case.get('subject', '')}"
+    is_sensitive = bool(en_case.get("victim_privacy_redacted")) or bool(_SENSITIVE_SUBJECT_RE.search(title_subj))
+    if is_sensitive:
+        en_case["victim_privacy_redacted"] = True
+
+    for key in ("case_title", "subject", "facts_summary", "court_reasoning_and_holding"):
+        val = en_case.get(key)
+        if isinstance(val, str):
+            en_case[key] = _sanitize_english_string(val, is_sensitive=is_sensitive)
+
+    for list_key in ("ratio_decidendi", "issues"):
+        vals = en_case.get(list_key)
+        if isinstance(vals, list):
+            en_case[list_key] = [
+                _sanitize_english_string(v, is_sensitive=is_sensitive) if isinstance(v, str) else v
+                for v in vals
+            ]
+    return en_case
+
+
 def _extract_case_brief_and_pii(case_data: dict[str, Any]) -> dict[str, Any]:
     """Agent 1 (Extractor & Privacy Pre-Scanner): Extract exact PII to redact, posture, directives, dates, statutes."""
     source_text = case_data["full_text_ne"][:120000]
@@ -333,8 +410,8 @@ def _extract_case_brief_and_pii(case_data: dict[str, Any]) -> dict[str, Any]:
 STANDARD LEGAL CITATION & PRIVACY POLICY:
 - Flag in `protected_entities` EVERY exact Nepali string that identifies:
   1. ANY minor / child under age 18 (whether victim, witness, or juvenile accused) — include full name, first name if unique, and any alias/nickname (उर्फ ...).
-  2. ANY victim and their relatives/family members in sexual offences, rape, human trafficking, domestic violence, or any case where NKP uses a pseudonym (परिवर्तित नाम ...).
-  3. Specific victim/minor residential addresses (ward/tole/village/house), schools, phone numbers, or citizenship numbers.
+  2. ANY victim (living or deceased) and their relatives/family members/complainants in sexual offences, rape (जबर्जस्ती करणी), murder combined with rape/sexual assault, human trafficking, domestic violence, child marriage, or any case where NKP uses a pseudonym (परिवर्तित नाम ...).
+  3. Specific victim/minor residential addresses (municipality + ward number, village/tole/house), schools, ALL personal phone/mobile numbers (in ANY case), and ALL citizenship/passport numbers (in ANY case).
 - Do NOT flag Supreme Court Judges, advocates, government offices, statutes, or adult party names openly published by NKP in standard civil/writ cases.
 
 Return STRICT JSON with exactly these keys:
@@ -512,6 +589,7 @@ PRE-REDACTED JUDGMENT TEXT (NEPALI):
         **translated,
         "translated_at": datetime.now(timezone.utc).isoformat(),
     }
+    base_en = _sanitize_english_pii(base_en)
     return _enrich_case_schema(base_en)
 
 
@@ -791,6 +869,10 @@ def main() -> int:
             )
             if idx < len(page_ids) and args.delay > 0:
                 time.sleep(args.delay)
+
+        if is_editorial_notice_only(case_data):
+            print(f"  [SKIP] Editorial review notice only (no full judgment) for NKP ID {pid}")
+            continue
 
         entry: dict[str, Any] = {
             "nkp_page_id": pid,
